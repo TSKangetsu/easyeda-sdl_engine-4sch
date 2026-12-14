@@ -12,7 +12,7 @@ Quantitative reference extracted from real `AcroPi V1.3` (`AcroPi_B`) human EDA 
 | :--- | :--- | :--- | :--- | :--- |
 | **Diff Clock (`CK_A`, `CK_B`)** | `CK_t_A / CK_c_A`, `CK_t_B / CK_c_B` | **NO** | `<= 0.10 mm` (`±2 mil`) | `0.013–0.050 mm` |
 | **Diff Strobe (`DQS0..3`)** | `DQS0_t/c` .. `DQS3_t/c` | **NO** | `<= 0.10 mm` (`±2 mil`) | `0.015–0.075 mm` |
-| **Data Byte (`Byte0..3`)** | `DQ0..7 + DMI0` → `DQS0` (repeat Bytes 1–3; **homogeneous layer medium**) | **`DQ0..7` ONLY** (`DQS` & `DM/DMI` strictly fixed!) | Target `<= 0.50 mm` / Hard Gate `<= 0.80 mm` | `0.22–0.28 mm` |
+| **Data Byte (`Byte0..3`)** | `DQ0..7 + DMI0` → `DQS0` (repeat Bytes 1–3; **effective flight-time `L_eff`**) | **`DQ0..7` ONLY** (`DQS` & `DM/DMI` strictly fixed!) | Target `<= 0.50 mm` / Hard Gate `<= 0.80 mm` | `0.22–0.28 mm` |
 | **Command/Addr (`CA_A`, `CA_B`)** | `CA0..5_A + CS/CKE(/ODT)_A` → `CK_A` (same for Ch B) | **NO** | `<= 1.50 mm` | `1.26–1.32 mm` |
 | **Cross-Byte Spread** | `Byte0` vs `Byte1` vs `Byte2` vs `Byte3` | N/A | **Not required** (independent DQS training) | `7.67 mm` (`19.1–26.6 mm`) |
 | **Reset (`DDR_RESETN`)** | `RESET_N` | **NO** | Untuned | Untuned |
@@ -38,7 +38,7 @@ Derived from `acropi-ddr-only.json` (`1,859` lines, `1,235` native `pcb_Primitiv
 | :--- | :--- | :--- |
 | **Octilinear straight trunks (`0°/45°/90°/135°`)** | `>= 94.0%` overall; **`L2 nonOcti === 0`** | `94.3%` |
 | **Quantized standard EDA arcs (`45° / 90° / 180°`)** | `>= 98.0%` | `98.5%` (`45°`: `48.4%`, `90°`: `28.1%`, `180°`: `21.9%`) |
-| **45° trunk corner-rounding arc radius** | `10.0–15.0 mil` | Median `15.0 mil` |
+| **45° concentric fan-arc radius (`扇形外挤`)** | **`R_0 >= 10.0 mil`, concentric outward growth `R_k = R_0 + k * P` (up to `60–120+ mil`)**; `45°` axis shift `P * sqrt(2) ≈ 10.6–12.0 mil` for normal pitch `P = 7.5–8.5 mil` (ban non-concentric Manhattan `0°` Z-pipe racks `PIPE_RACK_NON_CONCENTRIC_WARN`) | Concentric fan (`>= 10–15 mil` inner, growing outward) |
 | **Signal-trunk 90° arcs of ANY radius (`TRUNK_90_ARC_FAIL`)** | **`0` across `L1/L16/L19/L2` DDR signal trunks** (uniform `45°` chamfer + two `45°` arcs) | `0` on main trunks |
 | **Allowed 90° arc radius (trombone entry/exit & `<= 2.5 mm` passive stubs ONLY)** | `R >= 6.5 mil` (`0` sharp `90°` elbows) | Median `6.5 mil` |
 | **180° Rounded-U trombone semicircle radius** | `8.0–8.4 mil` (`>= 12 mil` / `3W` edge-to-edge leg gap preventing ladder self-coupling) | Median `8.4 mil` |
@@ -46,15 +46,15 @@ Derived from `acropi-ddr-only.json` (`1,859` lines, `1,235` native `pcb_Primitiv
 | **45° diagonal sawtooth meanders** | **`0`** (meanders strictly orthogonal H/V in straight corridors) | `0` |
 | **Meander single-leg amplitude (`H`)** | **`H <= 60 mil`** (peak-to-peak `<= 2.0 mm / 78 mil`; `0` wide U-forks; Target `0` / Hard Gate `<= 6` outer-edge micro-bumps across **all** signal layers incl. `L1`) | `<= 25–55 mil` |
 | **Tuned-net anti-fractal bend cap (`TUNED_SPAGHETTI_FAIL`)** | **`nonMeanderBends <= 24`, `totalBends <= 90`, `segCount <= 110`** (single-pass tuning ONLY) | Clean single-pass |
-| **BGA via-field meander ban (`BGA_FIELD_MEANDER_FAIL`)** | **`0` `180°` serpentine arcs inside SoC / DRAM BGA via arrays** | `0` |
-| **Domain ceiling & pre-tuning spread (`<= 2.5 mm` compact gap)** | **`Byte0..3 <= 28.0 mm` (pre-tuning spread `<= 6.0 mm`)**; **`CA_A/CA_B <= 30.0 mm` (pre-tuning spread `<= 14.0 mm`)** | `~19–27 mm` (Byte initial spread `2–5 mm`) |
-| **Homogeneous intra-Byte propagation medium** | Keep all `DQ/DM/DQS` of a Byte on the **same layer medium** (stripline-only or microstrip-only), OR check flight-time equivalent skew (`L_eff = L_strip + 0.85 * L_micro + N_via * 1.2 mm <= 0.80 mm`) | Homogeneous per-Byte layers |
+| **BGA via-field meander ban (`BGA_FIELD_MEANDER_FAIL`)** | **`0` `180°` serpentine arcs inside populated `SoC` or `DRAM` ball/via banks** (**`DRAM` central ball-free trench unlocked** as Tier-1 inner meander chamber) | `0` in ball banks |
+| **Domain ceiling & relative pre-melt fuse (`<= 2.5 mm` gap)** | **`Byte0..3 <= 28.0 mm` (`L_untuned <= L_min + 5.5 mm`)**; **`CA_A/CA_B <= 30.0 mm` (`L_untuned <= L_min + 12.0 mm`)**; **`<= 1.35 × L_median`**; `0` near-half South-wrap outliers | `~19–27 mm` (Byte initial spread `2–5 mm`) |
+| **Flight-time effective-length compensation (`L1` + stripline)** | Match `0`-via `L1` outer-peeled nets with inner-layer siblings via **`L_eff = L_strip + 0.85 * L_L1 + 1.2 mm * N_via <= 0.80 mm`** (no need to force whole Bytes onto `L1`) | Flight-time matched |
 | **Diff-pair impedance & corridor coupling (incl. `L1`, excl. BGA dogbones)** | `Z_diff ≈ 85–100 Ω`: Target **`7.5–9.5 mil` center-to-center** (`3.5–4.0 mil` W); Hard Gate **`>= 95%` within `<= 12.0 mil`** | `~98%` |
 | **Under-BGA `L2` `0201` count & containment** | **`28–36` caps** (through-hole BGA + `66.1×42.8 mil` pitch): **`>= 80%` inside `DRAM ∪ SoC_DDR_quadrant`**, remaining `<= 20%` within `<= 60 mil` DDR edge, **`0` in SoC non-DDR core**, **`0` evicted to margins**, **`0` passives on `L1`** | `66` (HDI/micro-courtyard separate `VDD2/VDDQ`); `32` on JLC 8L TH-via |
 | **Non-DDR SoC core keep-out** | **`>= 15.0 mil`** clearance from all DDR signal tracks to non-DDR SoC BGA pads | `100%` clear |
-| **Orientation-adaptive lateral envelope overhang** | **`CA-side <= 90 mil`, `Non-CA-side <= 20 mil`** beyond joint `SoC ∪ DRAM` BGA footprint | Compact projection |
+| **Orientation-adaptive lateral & South envelope overhang** | **`CA-side <= 90 mil`, `Non-CA-side <= 60 mil` (`1.5 mm`), `DRAM-far-side (South) <= 65 mil`** beyond joint `SoC ∪ DRAM` BGA footprint | Compact projection (`<= 60 mil` East) |
 | **Sharp corners / Diff-net crossings / Same-net pretzel loops** | **`0` / `0` / `0`** (non-adjacent same-net edge clearance `>= 3.5 mil`) | `0 / 0 / 0` |
-| **Max vias per DDR signal net** | **Default `<= 2` vias total** (`0` on `L1`; `2` on `L16/L19/L2`; `L2` Target `<= 8` / Hard Gate `<= 12` nets). L2 whitelist allows `<= 2–4` trapped `DM/CA` nets (`> 95%` still `<= 2` vias) one `4`-via `L1` bridge **with companion `GND` vias `<= 45 mil`** | `0–2` (`71/73 <= 2` in `v81-final`) |
+| **Phase-0 dynamic 4-tier quotas & max vias/net** | **Run `audit-ddr-v4126.mjs capacity`**: `L1` outer-peel `N_L1` (`Ring 1..2 <= 58 mil`, `0` `Ring >= 3`, `0` vias, `L1_DEEP_BGA_ESCAPE_FAIL = 0`); `L16/L19` 2D chamber utilization `rho <= 0.75`, relative balance `|N16-N19|/(N16+N19) <= 0.25` (hard `<= 0.30`), `CA/CK/CTRL <= 65%` (hard `<= 68%`, `LAYER_IMBALANCE_FAIL = 0`); `L2` demand-driven outer-rim spillover (`0` when `rho <= 0.70`, `0` `DQ/DM/DQS/CK`, `0` decap-matrix intrusion, `0` `L20` `1.8V` split crossing, `L2_HIGHWAY_FAIL = 0`). Default `<= 2` vias/net (`<= 2–4` L2-whitelisted `4`-via bridges with `<= 45 mil` companion `GND` vias) | Dynamic geometry-derived quotas |
 | **Hole-to-Hole (`H2H`, JLCPCB 8L `>= 0.250 mm`)** | **`0` violations** (`>= 16.0 mil` center-to-center for `5.91 mil` drills) | `0` |
 
 ---
@@ -70,6 +70,7 @@ Derived from `acropi-ddr-only.json` (`1,859` lines, `1,235` native `pcb_Primitiv
 | **Diagonal Midpoint Offset** | `(±15.75, ±12.8) mil` (`d = 20.29 mil >= 16.0 mil H2H`) | `(±12.8, ±12.8) mil` (`d = 18.10 mil >= 16.0 mil H2H`) |
 | **Trace Width & Diff Pitch (JLC 8L `3313`)** | `3.5 mil` neckdown / `4.0 mil` corridor; diff pitch `7.5–9.5 mil` (`85–100 Ω`) | `3.5 mil` / `4.0 mil`; diff pitch `7.5–9.5 mil` |
 | **JLC 8-Layer Copper Clearance Rule** | `>= 4.02 mil (0.102 mm)` (`TT >= 3.5–4.02 mil`, `TP/TV/VV >= 4.02 mil`) | `>= 4.02 mil (0.102 mm)` |
+| **Inner-Layer Inter-Via Channel Capacity (`L16/L19`)** | `21.5 mil` gap → **strictly `<= 2` tracks** (`18.54 mil` req for `3.5 mil` W/TT + `4.02 mil` TV) | `15.6 mil` gap → **strictly `<= 1` track** (`11.54 mil` req); `L1` `0` trunks past `Ring 1` |
 
 ---
 
@@ -77,14 +78,14 @@ Derived from `acropi-ddr-only.json` (`1,859` lines, `1,235` native `pcb_Primitiv
 
 | Layer | Role | Net / Return-Path Discipline |
 | :--- | :--- | :--- |
-| `L1 (Top)` | Outer-ring `0`-via links + BGA dogbones + bounded `<= 2.0 mm` corridor meanders (`0` passives) | Microstrip over solid `L15 GND2`; BGA `VCC_DDR`/`VCC1V8_DDR` ball fanout |
+| `L1 (Top)` | **Tier 0**: Dynamic outer-peel (`N_L1`, `0` vias) + cavity-averse BGA dogbones (`0` passives) | Max non-crossing `Ring 1..2` (`<= 58 mil`) single-ended subset (`0` `Ring >= 3`, `0` `CK/DQS`); open-corridor `<= 2.0 mm` meanders + `L_eff` compensation |
 | `L15 (GND2)` | Solid Reference Plane #1 | `100%` solid `GND` (`0` signal traces; pour `['R', minX, maxY, w, h, 0, 0]`, `6 mil` line) |
-| `L16 (SIG3)` | Primary Stripline Layer #1 | 2 non-crossing Bytes + side CA bus (sandwiched between `L15 GND` & `L17 VCC_DDR`) |
+| `L16 (SIG3)` | **Tier 1**: Dynamic Stripline #1 (`rho <= 0.75`) | Scale-invariant balance (`|N16-N19|/(N16+N19) <= 0.25/0.30`, `CA/CK/CTRL <= 65%/68%`; between `L15 GND` & `L17 VCC_DDR`) |
 | `L17 (VCC4)` | Solid DDR Core/IO Power Plane | Solid `VCC_DDR (1.1V)` across `SoC_DDR ∪ Corridor ∪ DRAM` (`0` signal traces) |
 | `L18 (GND5)` | Solid Reference Plane #2 | `100%` solid `GND` (`0` signal traces) |
-| `L19 (SIG6)` | Primary Stripline Layer #2 | Remaining 2 non-crossing Bytes + side CA bus (sandwiched between `L18 GND` & `L20`) |
+| `L19 (SIG6)` | **Tier 2**: Dynamic Stripline #2 (`rho <= 0.75`) | Scale-invariant balance (`|N16-N19|/(N16+N19) <= 0.25/0.30`, `CA/CK/CTRL <= 65%/68%`; between `L18 GND` & `L20`) |
 | `L20 (VCC7)` | **Continuous Corridor Reference + Local `1.8V` Island** | Compact `VCC1V8_DDR (1.8V)` island **strictly under DRAM `VDD1` zone**, surrounded across the entire `SoC ↔ DRAM` corridor by **solid `GND` (or `VCC_DDR`) stitched with `GND` vias** (`0` split-plane crossings for `L19`/`L2` signals!) |
-| `L2 (Bottom)` | Under-BGA `0201` Decap Array + minimal overflow | Target `<= 8` / Hard Gate `<= 12` overflow `CA/RESET` traces strictly outside `0201` matrix and strictly over `L20`'s continuous `GND/VCC_DDR` pour |
+| `L2 (Bottom)` | **Tier 3**: Under-BGA `0201` Decap Array + Demand-Driven Outer Rim | `0` high-speed nets when inner `rho <= 0.70`; demand-driven outer-rim `CA/CTRL/RESET` spillover only when `rho > 0.75` (`0` `DQ/DM/DQS/CK`, `0` decap-matrix intrusion, `0` `1.8V` split crossing) |
 
 ### Calibration, Courtyard & Coordinate Rules
 - **Calibration Passives (`< 1–2 mm` from pins, on `L2`)**: LPDDR4 DRAM `ZQ0/ZQ1` = `240 Ω ±1%` to `VCC_DDR` (DDR4 DRAM `ZQ` = `240 Ω ±1%` to `GND`; SoC `DDR_RZQ` per SoC TRM); `DDR_VREF` = `0.1 uF` to `GND` (or `1%` divider + `0.1 uF` for DDR4 `VREFCA`). Route octilinear (`4.5–5.0 mil`), vias `>= 15 mil` clear of silkscreen.

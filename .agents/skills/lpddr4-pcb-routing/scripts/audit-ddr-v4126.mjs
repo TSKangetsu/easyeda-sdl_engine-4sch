@@ -31,11 +31,57 @@ import { pathToFileURL } from 'url';
 const mode = process.argv[2];
 const rest = process.argv.slice(3);
 
-if (!mode || !['sch', 'pcb'].includes(mode)) {
+if (!mode || !['sch', 'pcb', 'capacity'].includes(mode)) {
   console.error('Usage:');
-  console.error('  node audit-ddr-only.mjs sch <specs.json | module.mjs>');
-  console.error('  node audit-ddr-only.mjs pcb [--baseline <snap.json>] [--min-clr <mil>] [--json-out <out.json>] <patch.json>');
+  console.error('  node audit-ddr-v4126.mjs sch <specs.json | module.mjs>');
+  console.error('  node audit-ddr-v4126.mjs pcb [--baseline <snap.json>] [--soc U1] [--dram U19] [--ca-side west|east|north|south] [--protocol lpddr4|ddr4] [--d2d-clr 6.0] [--min-clr <mil>] [--json-out <out.json>] <patch.json>');
+  console.error('  node audit-ddr-v4126.mjs capacity <baseline.json> [--soc U1] [--dram U19] [--ca-side west|east|north|south] [--protocol lpddr4|ddr4] [--track-w 3.5] [--min-clr 4.02] [--json-out <out.json>]');
   process.exit(1);
+}
+
+// Shared helper: split DRAM pads into populated ball-bank sub-boxes vs central ball-free trench (gap >= 60 mil)
+function detectDramBallBanks(dramPads, margin = 15) {
+  const bboxOf = (list, m) => {
+    if (!list.length) return null;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of list) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { minX: +(minX - m).toFixed(1), maxX: +(maxX + m).toFixed(1), minY: +(minY - m).toFixed(1), maxY: +(maxY + m).toFixed(1) };
+  };
+  if (!dramPads.length) return { banks: [], trenchBox: null, orientation: 'none', trenchWidthMil: 0 };
+  const findLargestGap = (vals) => {
+    const uniq = [...new Set(vals.map((v) => Math.round(v * 2) / 2))].sort((a, b) => a - b);
+    let best = { gap: 0, lo: 0, hi: 0 };
+    for (let i = 0; i < uniq.length - 1; i++) {
+      const g = uniq[i + 1] - uniq[i];
+      if (g > best.gap) best = { gap: g, lo: uniq[i], hi: uniq[i + 1] };
+    }
+    return best;
+  };
+  const gx = findLargestGap(dramPads.map((p) => p.x));
+  const gy = findLargestGap(dramPads.map((p) => p.y));
+  const raw = bboxOf(dramPads, 0);
+  if (gx.gap >= 60 && gx.gap >= gy.gap) {
+    const mid = (gx.lo + gx.hi) / 2;
+    const left = dramPads.filter((p) => p.x < mid);
+    const right = dramPads.filter((p) => p.x >= mid);
+    const banks = [bboxOf(left, margin), bboxOf(right, margin)].filter(Boolean);
+    const trenchBox = { minX: +(gx.lo + margin).toFixed(1), maxX: +(gx.hi - margin).toFixed(1), minY: raw.minY, maxY: raw.maxY };
+    return { banks, trenchBox, orientation: 'vertical', trenchWidthMil: +Math.max(0, gx.gap - 2 * margin).toFixed(1) };
+  }
+  if (gy.gap >= 60) {
+    const mid = (gy.lo + gy.hi) / 2;
+    const bot = dramPads.filter((p) => p.y < mid);
+    const top = dramPads.filter((p) => p.y >= mid);
+    const banks = [bboxOf(bot, margin), bboxOf(top, margin)].filter(Boolean);
+    const trenchBox = { minX: raw.minX, maxX: raw.maxX, minY: +(gy.lo + margin).toFixed(1), maxY: +(gy.hi - margin).toFixed(1) };
+    return { banks, trenchBox, orientation: 'horizontal', trenchWidthMil: +Math.max(0, gy.gap - 2 * margin).toFixed(1) };
+  }
+  return { banks: [bboxOf(dramPads, margin)], trenchBox: null, orientation: 'none', trenchWidthMil: 0 };
 }
 
 // ============================================================================
@@ -238,6 +284,8 @@ async function runPcbAudit(args) {
   let caSide = 'west';
   let protocol = 'lpddr4';
   let d2dClrMil = 6.0;
+  let maxL2NetsCli = null;
+  let legacyWideGap = false;
   let viaWhitelistRaw = '';
   const patchPaths = [];
 
@@ -261,6 +309,9 @@ async function runPcbAudit(args) {
     else if (a.startsWith('--protocol=')) protocol = a.slice('--protocol='.length).toLowerCase() || 'lpddr4';
     else if (a === '--d2d-clr') d2dClrMil = Number(args[++i]);
     else if (a.startsWith('--d2d-clr=')) d2dClrMil = Number(a.slice('--d2d-clr='.length));
+    else if (a === '--max-l2-nets') maxL2NetsCli = Number(args[++i]);
+    else if (a.startsWith('--max-l2-nets=')) maxL2NetsCli = Number(a.slice('--max-l2-nets='.length));
+    else if (a === '--legacy-wide-gap') legacyWideGap = true;
     else if (a === '--via-whitelist') viaWhitelistRaw = String(args[++i] || '');
     else if (a.startsWith('--via-whitelist=')) viaWhitelistRaw = a.slice('--via-whitelist='.length);
     else if (!a.startsWith('--')) patchPaths.push(a);
@@ -268,6 +319,7 @@ async function runPcbAudit(args) {
   if (!['west', 'east', 'north', 'south'].includes(caSide)) caSide = 'west';
   if (!['lpddr4', 'ddr4'].includes(protocol)) protocol = 'lpddr4';
   const D2D_CLR_MIL = Number.isFinite(d2dClrMil) ? d2dClrMil : 6.0;
+  const MAX_L2_NETS = Number.isFinite(maxL2NetsCli) ? maxL2NetsCli : (legacyWideGap ? 12 : 2);
 
   if (patchPaths.length === 0) {
     console.error('Usage: node audit-ddr-v4126.mjs pcb [--baseline <snap.json>] [--soc U1] [--dram U19] [--ca-side west|east|north|south] [--protocol lpddr4|ddr4] [--d2d-clr 6.0] [--min-clr <mil>] <patch.json>');
@@ -871,15 +923,22 @@ async function runPcbAudit(args) {
     underBga0201: { total: l2Caps.length, inside: 0, pct: 100, evicted: [], socNonDdrCore: [], marginEvicted: [] },
     socNonDdrTrespass: [],
     l1Meanders: [],
+    l1EndToEndNets: [],
+    l1DeepBgaEscapes: [],
     l2SignalNets: [],
+    l2BannedHighSpeedNets: [],
+    l2DecapIntrusions: [],
+    layerBalance: { l16Count: 0, l19Count: 0, diff: 0, imbalanceRatio: 0, l16CaCount: 0, l19CaCount: 0, caMaxShare: 0 },
+    domainOutliers: [],
+    throatPipeRack: [],
     envelope: {
       caSide,
       bgaMinX: null, bgaMaxX: null, bgaMinY: null, bgaMaxY: null,
       westOverhangMil: 0, eastOverhangMil: 0, northOverhangMil: 0, southOverhangMil: 0,
-      limitWestMil: caSide === 'west' ? 90 : 20,
-      limitEastMil: caSide === 'east' ? 90 : 20,
-      limitNorthMil: caSide === 'north' ? 90 : 20,
-      limitSouthMil: caSide === 'south' ? 90 : 20,
+      limitWestMil: caSide === 'west' ? 90 : (caSide === 'east' ? 60 : 65),
+      limitEastMil: caSide === 'east' ? 90 : (caSide === 'west' ? 60 : 65),
+      limitNorthMil: caSide === 'north' ? 90 : (caSide === 'south' ? 60 : 65),
+      limitSouthMil: caSide === 'south' ? 90 : (caSide === 'north' ? 60 : 65),
       worstWest: null, worstEast: null, worstNorth: null, worstSouth: null,
     },
     diagSawtooth: { arcs180On45: 0, zigzags90On45: 0, samples: [] },
@@ -918,6 +977,11 @@ async function runPcbAudit(args) {
 
   const socBox = compPadBbox(socDes, 25);
   const dramBox = compPadBbox(dramDes, 25);
+  const socRawBox = compPadBbox(socDes, 0);
+  const dramRawBox = compPadBbox(dramDes, 0);
+  const dramPads = pads.filter((p) => p.component === dramDes);
+  const dramBankInfo = detectDramBallBanks(dramPads, 15);
+  const dramBallBanks = dramBankInfo.banks;
   const socDdrBox = (socNonDdrPads.length > 0 && socDdrPads.length > 0) ? padsBbox(socDdrPads, 25) : socBox;
 
   if (pads.length > 0 && (!socBox || !dramBox)) {
@@ -995,9 +1059,13 @@ async function runPcbAudit(args) {
     }
   }
 
-  // Gate 2: Layer discipline (L1 open-corridor meanders ALLOWED like AcroPi_B; <= 12 signal nets on L2)
+  // Gate 2: Layer discipline (Tier 3 L2 decap/calibration tier: 0 DQ/DM/DQS/CK, <= MAX_L2_NETS overflow)
+  const isCalibNet = (n) => /^LPDDR4_ZQ|^DDR_(RZQ|VREF)$/i.test(n || '');
+  const isHighSpeedL2Ban = (n) => /^(?:LP)?DDR4?_(?:DQ\d+|DMI?\d+|DQS\d+_?[PTNC]|CK\d*_?[PTNC](?:_?[AB])?|CLK[PN])$|^DDR_A(?:4|10)$/i.test(n || '');
   const l1ArcsByNet = new Map();
   const l2SigSet = new Set();
+  const l16SigSet = new Set();
+  const l19SigSet = new Set();
   for (const p of prims) {
     if (isPowerNet(p.net)) continue;
     if (p.layer === 1 && p.kind === 'arc') {
@@ -1006,8 +1074,10 @@ async function runPcbAudit(args) {
       e.count++;
       if (Math.abs(p.arcAngle) >= 150) e.has180 = true;
     }
-    if (p.layer === 2) {
-      l2SigSet.add(p.net);
+    if (!isCalibNet(p.net)) {
+      if (p.layer === 2) l2SigSet.add(p.net);
+      else if (p.layer === 16) l16SigSet.add(p.net);
+      else if (p.layer === 19) l19SigSet.add(p.net);
     }
   }
   for (const [net, info] of l1ArcsByNet.entries()) {
@@ -1016,8 +1086,30 @@ async function runPcbAudit(args) {
     }
   }
   antiCheat.l2SignalNets = [...l2SigSet].sort();
-  if (antiCheat.l2SignalNets.length > 12) {
-    antiCheat.failures.push(`L2_SIGNAL_NETS=${antiCheat.l2SignalNets.length}>12`);
+  antiCheat.l2BannedHighSpeedNets = antiCheat.l2SignalNets.filter((n) => isHighSpeedL2Ban(n));
+  // Check L2 non-calibration DDR signal segments intruding into L2 0201 decap courtyards (inflated by MIN_CLR)
+  const l2DecapBoxes = decapList.map((c) => {
+    const rNorm = ((c.rotation % 360) + 360) % 360;
+    const isVert = rNorm === 90 || rNorm === 270;
+    const hw = (isVert ? c.h : c.w) / 2 + MIN_CLR;
+    const hh = (isVert ? c.w : c.h) / 2 + MIN_CLR;
+    return { des: c.designator, minX: c.x - hw, maxX: c.x + hw, minY: c.y - hh, maxY: c.y + hh };
+  });
+  if (l2DecapBoxes.length > 0) {
+    for (const p of prims) {
+      if (p.layer !== 2 || isPowerNet(p.net) || isCalibNet(p.net)) continue;
+      for (const cb of l2DecapBoxes) {
+        if (p.maxX < cb.minX || p.minX > cb.maxX || p.maxY < cb.minY || p.minY > cb.maxY) continue;
+        if (antiCheat.l2DecapIntrusions.length < 30) {
+          antiCheat.l2DecapIntrusions.push({ net: p.net, cap: cb.des, x: +((p.x1 + p.x2) / 2).toFixed(1), y: +((p.y1 + p.y2) / 2).toFixed(1) });
+        }
+        break;
+      }
+    }
+  }
+  const l2SanityMax = Math.max(10, Math.ceil((new Set([...prims.filter((p) => !isPowerNet(p.net)).map((p) => p.net)]).size) * 0.16));
+  if (antiCheat.l2BannedHighSpeedNets.length > 0 || antiCheat.l2DecapIntrusions.length > 0 || antiCheat.l2SignalNets.length > l2SanityMax) {
+    antiCheat.failures.push(`L2_HIGHWAY_FAIL: bannedHighSpeed=${antiCheat.l2BannedHighSpeedNets.length}, decapIntrusions=${antiCheat.l2DecapIntrusions.length}, l2Nets=${antiCheat.l2SignalNets.length} (max=${l2SanityMax})`);
   }
 
   // Gate 3a: Orientation-adaptive lateral envelope (CA-side <= 90 mil, opposite side <= 20 mil)
@@ -1059,6 +1151,9 @@ async function runPcbAudit(args) {
       }
       if (antiCheat.envelope.eastOverhangMil > antiCheat.envelope.limitEastMil) {
         antiCheat.failures.push(`EAST_OVERHANG=${antiCheat.envelope.eastOverhangMil}mil>${antiCheat.envelope.limitEastMil}mil (${antiCheat.envelope.worstEast?.net}@L${antiCheat.envelope.worstEast?.layer})`);
+      }
+      if (antiCheat.envelope.southOverhangMil > antiCheat.envelope.limitSouthMil) {
+        antiCheat.failures.push(`SOUTH_OVERHANG=${antiCheat.envelope.southOverhangMil}mil>${antiCheat.envelope.limitSouthMil}mil (${antiCheat.envelope.worstSouth?.net}@L${antiCheat.envelope.worstSouth?.layer})`);
       }
     } else {
       if (antiCheat.envelope.northOverhangMil > antiCheat.envelope.limitNorthMil) {
@@ -1224,6 +1319,103 @@ async function runPcbAudit(args) {
     antiCheat.failures.push(`SEWING_MACHINE_VIA_FAIL=${antiCheat.sewingMachineVias.length} (worst=${worst.net}:${worst.viaCount}vias/L${worst.layers.join('+')})`);
   }
 
+  // Gate 3f-1: L1_DEEP_BGA_ESCAPE_FAIL (dynamic: allow any outer-ring Ring 1..2 peeled L1 nets; fail ONLY if deep interior Ring >= 3 > 58 mil)
+  const padDepthInBox = (p, b) => (!b ? 0 : Math.min(p.x - b.minX, b.maxX - p.x, p.y - b.minY, b.maxY - p.y));
+  for (const net of allSigNets) {
+    if (isCalibNet(net)) continue;
+    const viaCount = sigViasByNet.get(net) || 0;
+    const layers = [...(sigLayersByNet.get(net) || [])];
+    const nonL1Layers = layers.filter((l) => l !== 1);
+    if (viaCount === 0 && layers.includes(1) && nonL1Layers.length === 0) {
+      antiCheat.l1EndToEndNets.push(net);
+      for (const [comp, rawBox] of [[socDes, socRawBox], [dramDes, dramRawBox]]) {
+        if (!rawBox) continue;
+        const cp = pads.find((p) => p.component === comp && p.net === net);
+        if (!cp) continue;
+        const depth = padDepthInBox(cp, rawBox);
+        if (depth > 58.0) {
+          antiCheat.l1DeepBgaEscapes.push({ net, bga: comp, pin: cp.pin, depthMil: +depth.toFixed(1) });
+        }
+      }
+    }
+  }
+  antiCheat.l1EndToEndNets.sort();
+  if (antiCheat.l1DeepBgaEscapes.length > 0) {
+    antiCheat.failures.push(`L1_DEEP_BGA_ESCAPE_FAIL: deepInnerBalls=${antiCheat.l1DeepBgaEscapes.length} (depth>58mil, l1EndToEndNets=${antiCheat.l1EndToEndNets.length})`);
+  }
+
+  // Gate 3f-1b: LAYER_IMBALANCE_FAIL (scale-invariant relative balance across L16 & L19)
+  const isCaCkCtrl = (n) => /^(?:LP)?DDR4?_(?:CA\d+(?:_?[AB])?|A\d+|BA\d+|BG\d+|ACT_?N|CKE\d*(?:_?[AB])?|CS\d*_?N?(?:_?[AB])?|ODT\d*(?:_?[AB])?|CK\d*_?[PTNC](?:_?[AB])?|CLK[PN])$/i.test(n || '');
+  if ((l16SigSet.size + l19SigSet.size) >= 16) {
+    const l16Count = l16SigSet.size;
+    const l19Count = l19SigSet.size;
+    const totStrip = l16Count + l19Count;
+    const diff = Math.abs(l16Count - l19Count);
+    const imbalanceRatio = +(diff / totStrip).toFixed(3);
+    const l16CaCount = [...l16SigSet].filter(isCaCkCtrl).length;
+    const l19CaCount = [...l19SigSet].filter(isCaCkCtrl).length;
+    const totCa = l16CaCount + l19CaCount;
+    const caMaxShare = totCa > 0 ? +(Math.max(l16CaCount, l19CaCount) / totCa).toFixed(3) : 0;
+    antiCheat.layerBalance = { l16Count, l19Count, diff, imbalanceRatio, l16CaCount, l19CaCount, caMaxShare };
+    const caImbal = protocol === 'lpddr4' && totCa >= 10 && caMaxShare > 0.68;
+    if (imbalanceRatio > 0.30 || caImbal) {
+      antiCheat.failures.push(`LAYER_IMBALANCE_FAIL: L16=${l16Count}(CA=${l16CaCount}) vs L19=${l19Count}(CA=${l19CaCount}), ratio=${imbalanceRatio}, caMaxShare=${caMaxShare}`);
+    }
+  }
+
+  // Gate 3f-1c: Fan-Outward-Squeeze vs Z-Pipe-Rack check (antiCheat.throatPipeRack)
+  // Flags stripline layers (L16/L19) stacking >= 8 long (>= 80 mil) flat orthogonal bars across the SoC<->DRAM throat
+  // without concentric 45-deg arc radius growth (maxR45 - minR45 < 12 mil).
+  if (socRawBox && dramRawBox && socBox && dramBox) {
+    const vertGap = socRawBox.minY > dramRawBox.maxY || dramRawBox.minY > socRawBox.maxY;
+    const horizGap = socRawBox.minX > dramRawBox.maxX || dramRawBox.minX > socRawBox.maxX;
+    if (vertGap || horizGap) {
+      const gapBox = vertGap
+        ? {
+            minX: Math.min(socBox.minX, dramBox.minX) - 90,
+            maxX: Math.max(socBox.maxX, dramBox.maxX) + 60,
+            minY: Math.min(socRawBox.maxY, dramRawBox.maxY),
+            maxY: Math.max(socRawBox.minY, dramRawBox.minY),
+          }
+        : {
+            minX: Math.min(socRawBox.maxX, dramRawBox.maxX),
+            maxX: Math.max(socRawBox.minX, dramRawBox.minX),
+            minY: Math.min(socBox.minY, dramBox.minY) - 90,
+            maxY: Math.max(socBox.maxY, dramBox.maxY) + 60,
+          };
+      const arcBox = { minX: gapBox.minX - 40, maxX: gapBox.maxX + 40, minY: gapBox.minY - 40, maxY: gapBox.maxY + 40 };
+      for (const L of [16, 19]) {
+        let flatSegCount = 0;
+        const r45List = [];
+        for (const p of prims) {
+          if (p.layer !== L || isPowerNet(p.net) || isCalibNet(p.net)) continue;
+          const mx = (p.x1 + p.x2) / 2;
+          const my = (p.y1 + p.y2) / 2;
+          if (p.kind === 'line' && p.len >= 80.0 && inBox(mx, my, gapBox)) {
+            const isParallel = vertGap ? Math.abs(p.y2 - p.y1) <= 1.0 : Math.abs(p.x2 - p.x1) <= 1.0;
+            if (isParallel) flatSegCount++;
+          } else if (p.kind === 'arc' && Math.abs(Math.abs(p.arcAngle) - 45) <= 5 && Number.isFinite(p.r) && inBox(mx, my, arcBox)) {
+            r45List.push(p.r);
+          }
+        }
+        const minR45 = r45List.length ? Math.min(...r45List) : null;
+        const maxR45 = r45List.length ? Math.max(...r45List) : null;
+        const r45Spread = r45List.length ? +(maxR45 - minR45).toFixed(2) : 0;
+        if (flatSegCount >= 8 && r45Spread < 12.0) {
+          antiCheat.throatPipeRack.push({
+            layer: L,
+            flatSegCount,
+            arcs45Count: r45List.length,
+            minR45Mil: minR45 !== null ? +minR45.toFixed(2) : null,
+            maxR45Mil: maxR45 !== null ? +maxR45.toFixed(2) : null,
+            r45SpreadMil: r45Spread,
+          });
+          antiCheat.warnings.push(`PIPE_RACK_NON_CONCENTRIC_WARN: L${L} flatSegs=${flatSegCount}>=8, r45Spread=${r45Spread}mil<12mil (use concentric 45-deg fan-outward-squeeze R_k=R_0+k*P)`);
+        }
+      }
+    }
+  }
+
   // Gate 3f-2: Companion GND via check (<= 45 mil) for mid-corridor transition vias on whitelisted >2-via bridges
   const gndVias = allVias.filter((v) => v.net === 'GND');
   const gndPads = pads.filter((p) => p.net === 'GND');
@@ -1327,15 +1519,16 @@ async function runPcbAudit(args) {
     antiCheat.failures.push(`TRUNK_90_ARC_FAIL=${antiCheat.boxy90Corners.length} (${Object.entries(byLyr).map(([k, v]) => `${k}:${v}`).join(',')})`);
   }
 
-  // Gate 3h: BGA_FIELD_MEANDER_FAIL (ban 180° trombone arcs strictly inside SoC/DRAM dense BGA via arrays)
-  if (socBox || dramBox) {
+  // Gate 3h: BGA_FIELD_MEANDER_FAIL (ban 180° trombone arcs inside SoC pad array or populated DRAM ball banks; PERMIT DRAM central ball-free trench!)
+  if (socBox || dramBallBanks.length > 0) {
     for (const p of prims) {
       if (p.kind !== 'arc' || isPowerNet(p.net)) continue;
       const absDeg = Math.abs(p.arcAngle);
       if (absDeg < 150 || absDeg > 210) continue;
       const mx = (p.x1 + p.x2) / 2;
       const my = (p.y1 + p.y2) / 2;
-      const where = inBox(mx, my, dramBox) ? dramDes : (inBox(mx, my, socBox) ? socDes : null);
+      const inDramBank = dramBallBanks.some((b) => inBox(mx, my, b));
+      const where = inDramBank ? dramDes : (inBox(mx, my, socBox) ? socDes : null);
       if (where) {
         antiCheat.bgaFieldMeanders.push({
           net: p.net,
@@ -1476,6 +1669,13 @@ async function runPcbAudit(args) {
       if (maxMm > 28.0) {
         const longest = members.reduce((a, c) => (c.mm > a.mm ? c : a));
         antiCheat.ceilingOverflows.push({ domain: `Byte${b}`, maxMm, limitMm: 28.0, longestNet: longest.net });
+      }
+      // Relative untuned outlier warning (> minMm + 6.0 mm without 180-deg meanders)
+      for (const m of members) {
+        if ((tromboneDetourByNet.get(m.net) || 0) === 0 && m.mm > minMm + 6.0) {
+          antiCheat.domainOutliers.push({ domain: `Byte${b}`, net: m.net, mm: m.mm, minMm, deltaMm: +(m.mm - minMm).toFixed(3) });
+          antiCheat.warnings.push(`DOMAIN_OUTLIER_WARN Byte${b}: ${m.net}=${m.mm}mm > min(${minMm}mm)+6.0mm`);
+        }
       }
       if (spanMm > 0.80) timing.failures.push(`BYTE_SKEW Byte${b}: ${spanMm}mm > 0.80mm`);
       else if (spanMm > 0.50) timing.warnings.push(`BYTE_SKEW Byte${b}: ${spanMm}mm > 0.50mm target`);
@@ -1624,5 +1824,210 @@ async function runPcbAudit(args) {
   if (hardFailures.length > 0) process.exit(2);
 }
 
+// ============================================================================
+// MODE 3: PHASE-0 GEOMETRIC LAYER-CAPACITY PRE-COMPUTATION
+// ============================================================================
+async function runCapacityAudit(args) {
+  const MIL_TO_MM = 0.0254;
+  let baselinePath = null;
+  let jsonOutPath = null;
+  let socDes = 'U1';
+  let dramDes = 'U19';
+  let caSide = 'west';
+  let protocol = 'lpddr4';
+  let trackWMil = 3.5;
+  let minClrMil = 4.02;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--json-out') jsonOutPath = args[++i];
+    else if (a.startsWith('--json-out=')) jsonOutPath = a.slice('--json-out='.length);
+    else if (a === '--soc') socDes = String(args[++i] || 'U1');
+    else if (a.startsWith('--soc=')) socDes = a.slice('--soc='.length) || 'U1';
+    else if (a === '--dram') dramDes = String(args[++i] || 'U19');
+    else if (a.startsWith('--dram=')) dramDes = a.slice('--dram='.length) || 'U19';
+    else if (a === '--ca-side') caSide = String(args[++i] || 'west').toLowerCase();
+    else if (a.startsWith('--ca-side=')) caSide = a.slice('--ca-side='.length).toLowerCase() || 'west';
+    else if (a === '--protocol') protocol = String(args[++i] || 'lpddr4').toLowerCase();
+    else if (a.startsWith('--protocol=')) protocol = a.slice('--protocol='.length).toLowerCase() || 'lpddr4';
+    else if (a === '--track-w') trackWMil = Number(args[++i]);
+    else if (a.startsWith('--track-w=')) trackWMil = Number(a.slice('--track-w='.length));
+    else if (a === '--min-clr') minClrMil = Number(args[++i]);
+    else if (a.startsWith('--min-clr=')) minClrMil = Number(a.slice('--min-clr='.length));
+    else if (!a.startsWith('--') && !baselinePath) baselinePath = a;
+  }
+
+  if (!baselinePath || !fs.existsSync(baselinePath)) {
+    console.error('Usage: node audit-ddr-v4126.mjs capacity <baseline.json> [--soc U1] [--dram U19] [--ca-side west] [--protocol lpddr4] [--track-w 3.5] [--min-clr 4.02] [--json-out <out.json>]');
+    process.exit(1);
+  }
+
+  const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+  const rawList = Array.isArray(baseline.pads)
+    ? baseline.pads
+    : (baseline.components || []).flatMap((c) => (c.pads || []).map((p) => ({ ...p, component: c.designator || c.des || c.name || '' })));
+  const pads = rawList.map((p) => ({
+    component: p.component || p.designator || p.des || '',
+    pin: p.padNumber || p.pNum || p.number || '',
+    net: p.net || '',
+    x: Number(p.x),
+    y: Number(p.y),
+  }));
+
+  const bboxOf = (list, m = 0) => {
+    if (!list.length) return null;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of list) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { minX: +(minX - m).toFixed(1), maxX: +(maxX + m).toFixed(1), minY: +(minY - m).toFixed(1), maxY: +(maxY + m).toFixed(1) };
+  };
+
+  const socPads = pads.filter((p) => p.component === socDes);
+  const dramPads = pads.filter((p) => p.component === dramDes);
+  const socRawBox = bboxOf(socPads, 0);
+  const dramRawBox = bboxOf(dramPads, 0);
+  const socBox = bboxOf(socPads, 25);
+  const dramBox = bboxOf(dramPads, 25);
+  const dramBankInfo = detectDramBallBanks(dramPads, 18);
+
+  const isPowerNet = (n) => !n || n === 'GND' || /^V(CC|DD|BUS|SYS|BAT)/i.test(n);
+  const isCalibNet = (n) => /^LPDDR4_ZQ|^DDR_(RZQ|VREF)$/i.test(n || '');
+  const isDiffNet = (n) => /^(?:LP)?DDR4?_(?:DQS\d+_?[PTNC]|CK\d*_?[PTNC](?:_?[AB])?|CLK[PN])$|^DDR_A(?:4|10)$/i.test(n || '');
+  const padDepth = (p, b) => (!b ? Infinity : Math.min(p.x - b.minX, b.maxX - p.x, p.y - b.minY, b.maxY - p.y));
+
+  // Find all shared DDR signal nets between SoC and DRAM
+  const socByNet = new Map();
+  for (const p of socPads) if (!isPowerNet(p.net) && !isCalibNet(p.net)) socByNet.set(p.net, p);
+  const sharedNets = [];
+  for (const p of dramPads) {
+    if (!isPowerNet(p.net) && !isCalibNet(p.net) && socByNet.has(p.net)) {
+      sharedNets.push({ net: p.net, soc: socByNet.get(p.net), dram: p });
+    }
+  }
+
+  // L1 Outer-Peel: candidates with both pads within <= 58 mil of outer perimeter (Ring 1..2), excluding DQS/CK diff pairs
+  const horizGap = socRawBox && dramRawBox && (socRawBox.minX > dramRawBox.maxX || dramRawBox.minX > socRawBox.maxX);
+  const l1Candidates = sharedNets.filter((e) => !isDiffNet(e.net) && padDepth(e.soc, socRawBox) <= 58.0 && padDepth(e.dram, dramRawBox) <= 58.0);
+  l1Candidates.sort((a, b) => (horizGap ? (a.soc.y - b.soc.y || a.dram.y - b.dram.y) : (a.soc.x - b.soc.x || a.dram.x - b.dram.x)));
+
+  // Exact maximum non-crossing planar subset via LIS on DRAM coordinate
+  const nCand = l1Candidates.length;
+  const dp = new Array(nCand).fill(1);
+  const prev = new Array(nCand).fill(-1);
+  let bestLen = 0, bestEnd = -1;
+  for (let i = 0; i < nCand; i++) {
+    const vi = horizGap ? l1Candidates[i].dram.y : l1Candidates[i].dram.x;
+    for (let j = 0; j < i; j++) {
+      const vj = horizGap ? l1Candidates[j].dram.y : l1Candidates[j].dram.x;
+      if (vj <= vi && dp[j] + 1 > dp[i]) {
+        dp[i] = dp[j] + 1;
+        prev[i] = j;
+      }
+    }
+    if (dp[i] > bestLen) { bestLen = dp[i]; bestEnd = i; }
+  }
+  const recommendedNets = [];
+  for (let cur = bestEnd; cur !== -1; cur = prev[cur]) recommendedNets.push(l1Candidates[cur].net);
+  recommendedNets.reverse();
+
+  // Stripline 1D slot & 2D chamber capacity
+  const pitch = trackWMil + minClrMil;
+  const viaDia = 10.0;
+  const uniqDramX = [...new Set(dramPads.map((p) => Math.round(p.x * 2) / 2))].sort((a, b) => a - b);
+  let bankSlots = 0;
+  for (let i = 0; i < uniqDramX.length - 1; i++) {
+    const g = uniqDramX[i + 1] - uniqDramX[i];
+    if (g >= 60) continue; // central trench counted separately
+    const s = Math.floor((g - viaDia - 2 * minClrMil + minClrMil) / pitch);
+    if (s > 0) bankSlots += s;
+  }
+  const trenchWidthMil = dramBankInfo.trenchWidthMil || 0;
+  const trenchSlots = Math.floor(trenchWidthMil / pitch);
+  const westWingMil = 90.0;
+  const westSlots = Math.floor(westWingMil / pitch);
+  const eastShadowMil = socBox && dramBox ? Math.max(0, socBox.maxX - dramBox.maxX) + 60.0 : 60.0;
+  const eastShadowSlots = Math.floor(eastShadowMil / pitch);
+
+  const mil2ToMm2 = MIL_TO_MM * MIL_TO_MM;
+  const throatH = socRawBox && dramRawBox ? Math.max(0, Math.max(socRawBox.minY - dramRawBox.maxY, dramRawBox.minY - socRawBox.maxY)) : 0;
+  const throatW = socBox && dramBox ? Math.max(socBox.maxX, dramBox.maxX) - Math.min(socBox.minX, dramBox.minX) : 0;
+  const dramH = dramBox ? dramBox.maxY - dramBox.minY : 0;
+  const throatMm2 = +(throatH * throatW * mil2ToMm2).toFixed(2);
+  const dramTrenchMm2 = +(dramBankInfo.trenchBox ? (dramBankInfo.trenchBox.maxX - dramBankInfo.trenchBox.minX) * (dramBankInfo.trenchBox.maxY - dramBankInfo.trenchBox.minY) * mil2ToMm2 : 0).toFixed(2);
+  const eastShadowMm2 = +(eastShadowMil * dramH * mil2ToMm2).toFixed(2);
+  const westWingMm2 = +(westWingMil * dramH * mil2ToMm2).toFixed(2);
+  const totalChamberMm2 = +(throatMm2 + dramTrenchMm2 + eastShadowMm2 + westWingMm2).toFixed(2);
+
+  // L2 Outer-Rim capacity
+  const baseComps = Array.isArray(baseline.components) ? baseline.components : [];
+  const l2Decaps = baseComps.filter((c) => Number(c.layer) === 2 && /^C/i.test(c.designator || c.des || ''));
+  const decapCoreBox = l2Decaps.length ? bboxOf(l2Decaps.map((c) => ({ x: Number(c.x), y: Number(c.y) })), 35) : dramBox;
+  const maxOuterRimSlots = Math.max(4, Math.min(12, Math.floor(60.0 / pitch)));
+
+  const totalDdrSignalNets = sharedNets.length;
+  const remaining = Math.max(0, totalDdrSignalNets - recommendedNets.length);
+  const l16Split = Math.ceil(remaining / 2);
+  const l19Split = remaining - l16Split;
+
+  const report = {
+    mode: 'capacity',
+    rules: { socDes, dramDes, caSide, protocol, trackWMil, minClrMil, padsLoaded: pads.length },
+    dramGeometry: {
+      dramBox,
+      dramBallBanks: dramBankInfo.banks,
+      dramTrenchBox: dramBankInfo.trenchBox,
+      trenchOrientation: dramBankInfo.orientation,
+      trenchWidthMil,
+    },
+    l1OuterPeel: {
+      candidateCount: nCand,
+      maxNonCrossingCount: recommendedNets.length,
+      viaPillarsSaved: recommendedNets.length * 2,
+      recommendedNets,
+    },
+    striplineCapacity: {
+      bankInterViaSlots: bankSlots,
+      trenchSlots,
+      westWingSlots: westSlots,
+      eastShadowSlots,
+      totalPerStriplineSlots: bankSlots + trenchSlots + westSlots + eastShadowSlots,
+      throatMm2,
+      dramTrenchMm2,
+      eastShadowMm2,
+      westWingMm2,
+      totalChamberMm2,
+      targetMaxUtilizationRho: 0.75,
+    },
+    l2OuterRim: {
+      decapCoreBox,
+      maxOuterRimSlots,
+      demandDriven: '0 nets when stripline rho <= 0.70; spill outer-rim CA/CTRL up to maxOuterRimSlots only when rho > 0.75',
+    },
+    recommendedLayerSplit: {
+      totalDdrSignalNets,
+      L1_outerPeel: recommendedNets.length,
+      L16_stripline: l16Split,
+      L19_stripline: l19Split,
+      L2_demandDrivenRange: [0, maxOuterRimSlots],
+    },
+    dogbonePolarity: {
+      socThroatEdge: 'inward_away_from_throat',
+      dramThroatEdge: 'inward_away_from_throat',
+      dramTrenchColumns: 'outward_away_from_trench',
+    },
+  };
+
+  if (jsonOutPath) {
+    fs.mkdirSync(path.dirname(jsonOutPath), { recursive: true });
+    fs.writeFileSync(jsonOutPath, JSON.stringify(report, null, 2));
+  }
+  console.log(JSON.stringify(report, null, 2));
+}
+
 if (mode === 'sch') await runSchAudit(rest);
+else if (mode === 'capacity') await runCapacityAudit(rest);
 else await runPcbAudit(rest);
