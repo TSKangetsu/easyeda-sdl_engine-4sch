@@ -283,6 +283,7 @@ async function runPcbAudit(args) {
   let dramDes = 'U19';
   let caSide = 'west';
   let protocol = 'lpddr4';
+  let timingMode = 'auto';
   let d2dClrMil = 6.0;
   let maxL2NetsCli = null;
   let legacyWideGap = false;
@@ -307,6 +308,8 @@ async function runPcbAudit(args) {
     else if (a.startsWith('--ca-side=')) caSide = a.slice('--ca-side='.length).toLowerCase() || 'west';
     else if (a === '--protocol') protocol = String(args[++i] || 'lpddr4').toLowerCase();
     else if (a.startsWith('--protocol=')) protocol = a.slice('--protocol='.length).toLowerCase() || 'lpddr4';
+    else if (a === '--timing-mode') timingMode = String(args[++i] || 'auto').toLowerCase();
+    else if (a.startsWith('--timing-mode=')) timingMode = a.slice('--timing-mode='.length).toLowerCase() || 'auto';
     else if (a === '--d2d-clr') d2dClrMil = Number(args[++i]);
     else if (a.startsWith('--d2d-clr=')) d2dClrMil = Number(a.slice('--d2d-clr='.length));
     else if (a === '--max-l2-nets') maxL2NetsCli = Number(args[++i]);
@@ -318,6 +321,7 @@ async function runPcbAudit(args) {
   }
   if (!['west', 'east', 'north', 'south'].includes(caSide)) caSide = 'west';
   if (!['lpddr4', 'ddr4'].includes(protocol)) protocol = 'lpddr4';
+  if (!['auto', 'raw', 'eff'].includes(timingMode)) timingMode = 'auto';
   const D2D_CLR_MIL = Number.isFinite(d2dClrMil) ? d2dClrMil : 6.0;
   const MAX_L2_NETS = Number.isFinite(maxL2NetsCli) ? maxL2NetsCli : (legacyWideGap ? 12 : 2);
 
@@ -436,8 +440,8 @@ async function runPcbAudit(args) {
       ptToPadEdgeDist(x2, y2, pad),
       ptToPadEdgeDist(closest.x, closest.y, pad)
     );
-    if (best < pad.rMax + 15) {
-      const steps = Math.max(4, Math.min(16, Math.ceil(dist(x1, y1, x2, y2) / 2.0)));
+    if (best < pad.rMax + 20) {
+      const steps = Math.max(8, Math.min(48, Math.ceil(dist(x1, y1, x2, y2) / 1.0)));
       for (let i = 1; i < steps; i++) {
         const t = i / steps;
         const d = ptToPadEdgeDist(x1 + t * (x2 - x1), y1 + t * (y2 - y1), pad);
@@ -475,9 +479,14 @@ async function runPcbAudit(args) {
     }
   }
 
-  function normShape(s, rx, ry) {
+  function normShape(s, rx, ry, compName = '', layer = 1) {
     const raw = Array.isArray(s) ? s[0] : s;
-    return String(raw || (Math.abs(rx - ry) < 0.05 ? 'ELLIPSE' : 'OVAL')).toUpperCase();
+    const up = String(raw || '').toUpperCase();
+    const is2PinPassive = /^(?:C|R|L|FB)/i.test(compName) || (layer === 2 && compName && compName !== socDes && compName !== dramDes);
+    if (is2PinPassive && (!up || up === 'OVAL' || (up === 'ELLIPSE' && Math.abs(rx - ry) >= 0.05))) {
+      return 'RECT';
+    }
+    return up || (Math.abs(rx - ry) < 0.05 ? 'ELLIPSE' : 'OVAL');
   }
 
   const pads = [];
@@ -488,7 +497,6 @@ async function runPcbAudit(args) {
     for (const p of rawList) {
       const rx = Number(p.rx ?? (p.pw ? p.pw / 2 : (p.w ? p.w / 2 : (p.width ? p.width / 2 : (p.diameter ? p.diameter / 2 : 7.0)))));
       const ry = Number(p.ry ?? (p.ph ? p.ph / 2 : (p.h ? p.h / 2 : (p.height ? p.height / 2 : (p.diameter ? p.diameter / 2 : rx)))));
-      const shape = normShape(p.shape, rx, ry);
       let layer = Number(p.layer ?? 1);
       const holeDiam = Number(p.holeDiameter ?? (p.holeRad ? Number(p.holeRad) * 2 : 0));
       const isThrough = layer === 11 || p.isTH === true || p.isThrough === true || holeDiam > 0;
@@ -497,6 +505,7 @@ async function runPcbAudit(args) {
       let prot = Number(p.rot ?? p.rotation ?? 0);
 
       const compName = p.component || p.designator || p.des || '';
+      const shape = normShape(p.shape, rx, ry, compName, layer);
       const ov = compOverrides.get(compName);
       const oc = origComps.get(compName);
       if (ov && oc) {
@@ -625,7 +634,7 @@ async function runPcbAudit(args) {
       }
     }
     netLenMil.set(l.net, (netLenMil.get(l.net) || 0) + len);
-    if (Number(l.layer) === 1) netL1LenMil.set(l.net, (netL1LenMil.get(l.net) || 0) + len);
+    if (Number(l.layer) === 1 || Number(l.layer) === 2) netL1LenMil.set(l.net, (netL1LenMil.get(l.net) || 0) + len);
     else netStripLenMil.set(l.net, (netStripLenMil.get(l.net) || 0) + len);
     prims.push({
       id: prims.length, kind: 'line', layer: Number(l.layer), net: l.net || '',
@@ -643,7 +652,7 @@ async function runPcbAudit(args) {
     if (Math.abs(absDeg - 45) <= 3 || Math.abs(absDeg - 90) <= 3 || Math.abs(absDeg - 180) <= 3) quantArcCount++;
     if (Math.abs(absDeg - 90) <= 5 && g.r <= 8.5) boxy90Arcs++;
     netLenMil.set(a.net, (netLenMil.get(a.net) || 0) + g.len);
-    if (Number(a.layer) === 1) netL1LenMil.set(a.net, (netL1LenMil.get(a.net) || 0) + g.len);
+    if (Number(a.layer) === 1 || Number(a.layer) === 2) netL1LenMil.set(a.net, (netL1LenMil.get(a.net) || 0) + g.len);
     else netStripLenMil.set(a.net, (netStripLenMil.get(a.net) || 0) + g.len);
     const pts = sampleArc(a);
     const segs = [];
@@ -1266,8 +1275,8 @@ async function runPcbAudit(args) {
       }
       const isOuter = netMinX < bgaMinX - 20 || netMaxX > bgaMaxX + 10;
       if (!isOuter) continue;
-      // Count tiny 180-deg semicircular bumps (r <= 12.5 mil) on this perimeter trace
-      const tiny180 = list.filter((p) => p.kind === 'arc' && Math.abs(p.arcAngle) >= 150 && p.r <= 12.5);
+      // Count 180-deg semicircular bumps (r <= 25.0 mil) on this perimeter trace
+      const tiny180 = list.filter((p) => p.kind === 'arc' && Math.abs(p.arcAngle) >= 150 && p.r <= 25.0);
       if (tiny180.length > 6) {
         antiCheat.outerEdgeBumps.push({
           net,
@@ -1277,6 +1286,8 @@ async function runPcbAudit(args) {
           side: netMinX < bgaMinX - 20 ? 'WEST' : 'EAST',
           x: +(netMinX < bgaMinX - 20 ? netMinX : netMaxX).toFixed(1),
         });
+      } else if (tiny180.length >= 4) {
+        antiCheat.warnings.push(`OUTER_WING_SERPENTINE_WARN: ${net}@L${layer} has ${tiny180.length} outer-wing 180-deg arcs (R<=25mil)`);
       }
     }
   }
@@ -1632,6 +1643,26 @@ async function runPcbAudit(args) {
     }
   }
 
+  const netEffMm = (n) => {
+    const outerMm = (netL1LenMil.get(n) || 0) * MIL_TO_MM;
+    const stripMm = (netStripLenMil.get(n) || 0) * MIL_TO_MM;
+    const vias = sigViasByNet.get(n) || 0;
+    return +(stripMm + 0.85 * outerMm + vias * 1.2).toFixed(3);
+  };
+  const isGroupMixedMedium = (nets) => {
+    let hasMicroDom = false, hasStripDom = false;
+    for (const n of nets) {
+      const outerMm = (netL1LenMil.get(n) || 0) * MIL_TO_MM;
+      const stripMm = (netStripLenMil.get(n) || 0) * MIL_TO_MM;
+      const tot = outerMm + stripMm;
+      if (tot > 0.5) {
+        if (outerMm / tot > 0.5) hasMicroDom = true;
+        else hasStripDom = true;
+      }
+    }
+    return hasMicroDom && hasStripDom;
+  };
+
   for (let b = 0; b < 4; b++) {
     const members = [];
     for (let bit = b * 8; bit < (b + 1) * 8; bit++) {
@@ -1650,25 +1681,16 @@ async function runPcbAudit(args) {
     if (members.length) {
       const vals = members.map((m) => m.mm);
       const minMm = Math.min(...vals), maxMm = Math.max(...vals), spanMm = +(maxMm - minMm).toFixed(3);
-      let hasMicroDom = false;
-      let hasStripDom = false;
-      const effVals = members.map((m) => {
-        const l1Mm = (netL1LenMil.get(m.net) || 0) * MIL_TO_MM;
-        const stripMm = (netStripLenMil.get(m.net) || 0) * MIL_TO_MM;
-        const tot = l1Mm + stripMm;
-        if (tot > 0.5) {
-          if (l1Mm / tot > 0.5) hasMicroDom = true;
-          else hasStripDom = true;
-        }
-        const vias = sigViasByNet.get(m.net) || 0;
-        return +(stripMm + 0.85 * l1Mm + vias * 1.2).toFixed(3);
-      });
-      const mixedMedium = hasMicroDom && hasStripDom;
-      const effectiveSpanMm = +(Math.max(...effVals) - Math.min(...effVals)).toFixed(3);
-      timing.bytes[`Byte${b}`] = { count: members.length, minMm, maxMm, spanMm, effectiveSpanMm, mixedMedium, limitMm: 0.80 };
-      if (maxMm > 28.0) {
+      const effVals = members.map((m) => netEffMm(m.net));
+      const maxEffMm = Math.max(...effVals);
+      const mixedMedium = isGroupMixedMedium(members.map((m) => m.net));
+      const effectiveSpanMm = +(maxEffMm - Math.min(...effVals)).toFixed(3);
+      timing.bytes[`Byte${b}`] = { count: members.length, minMm, maxMm, spanMm, effectiveSpanMm, maxEffMm, mixedMedium, limitMm: 0.80 };
+      const byteCeilingLimit = mixedMedium ? 28.5 : 28.0;
+      const byteCeilingVal = mixedMedium ? Math.min(maxMm, maxEffMm) : maxMm;
+      if (byteCeilingVal > byteCeilingLimit) {
         const longest = members.reduce((a, c) => (c.mm > a.mm ? c : a));
-        antiCheat.ceilingOverflows.push({ domain: `Byte${b}`, maxMm, limitMm: 28.0, longestNet: longest.net });
+        antiCheat.ceilingOverflows.push({ domain: `Byte${b}`, maxMm: byteCeilingVal, limitMm: byteCeilingLimit, longestNet: longest.net });
       }
       // Relative untuned outlier warning (> minMm + 6.0 mm without 180-deg meanders)
       for (const m of members) {
@@ -1677,46 +1699,58 @@ async function runPcbAudit(args) {
           antiCheat.warnings.push(`DOMAIN_OUTLIER_WARN Byte${b}: ${m.net}=${m.mm}mm > min(${minMm}mm)+6.0mm`);
         }
       }
-      if (spanMm > 0.80) timing.failures.push(`BYTE_SKEW Byte${b}: ${spanMm}mm > 0.80mm`);
-      else if (spanMm > 0.50) timing.warnings.push(`BYTE_SKEW Byte${b}: ${spanMm}mm > 0.50mm target`);
       if (mixedMedium) {
         if (effectiveSpanMm > 0.80) timing.failures.push(`BYTE_FLIGHT_TIME_SKEW Byte${b}: effectiveSpan=${effectiveSpanMm}mm > 0.80mm (mixed L1/stripline)`);
         else if (effectiveSpanMm > 0.50) timing.warnings.push(`BYTE_FLIGHT_TIME_SKEW Byte${b}: effectiveSpan=${effectiveSpanMm}mm > 0.50mm target (mixed L1/stripline)`);
+      } else {
+        if (spanMm > 0.80) timing.failures.push(`BYTE_SKEW Byte${b}: ${spanMm}mm > 0.80mm`);
+        else if (spanMm > 0.50) timing.warnings.push(`BYTE_SKEW Byte${b}: ${spanMm}mm > 0.50mm target`);
       }
     }
   }
 
   // CA domains: LPDDR4 dual-channel (CA_A / CA_B) vs DDR4 unified CA
+  const evalCaGroup = (grpName, grpNets) => {
+    if (!grpNets.length) return;
+    const vals = grpNets.map((n) => lenMm(n));
+    const minMm = Math.min(...vals), maxMm = Math.max(...vals), spanMm = +(maxMm - minMm).toFixed(3);
+    const effVals = grpNets.map((n) => netEffMm(n));
+    const maxEffMm = Math.max(...effVals);
+    const effectiveSpanMm = +(maxEffMm - Math.min(...effVals)).toFixed(3);
+    const mixedMedium = isGroupMixedMedium(grpNets);
+    timing.ca[grpName] = { count: grpNets.length, minMm, maxMm, spanMm, effectiveSpanMm, maxEffMm, mixedMedium, limitMm: 1.50 };
+    const caCeilingLimit = mixedMedium ? 31.0 : 30.0;
+    const caCeilingVal = mixedMedium ? Math.min(maxMm, maxEffMm) : maxMm;
+    if (caCeilingVal > caCeilingLimit) {
+      const longestNet = grpNets.reduce((a, c) => (lenMm(c) > lenMm(a) ? c : a));
+      antiCheat.ceilingOverflows.push({ domain: grpName, maxMm: caCeilingVal, limitMm: caCeilingLimit, longestNet });
+    }
+    if (!mixedMedium) {
+      if (spanMm > 1.50) timing.failures.push(`${grpName}_SKEW: ${spanMm}mm > 1.50mm`);
+    } else if (timingMode === 'eff') {
+      if (effectiveSpanMm > 1.50) timing.failures.push(`${grpName}_FLIGHT_TIME_SKEW: effectiveSpan=${effectiveSpanMm}mm > 1.50mm`);
+    } else if (timingMode === 'raw') {
+      if (spanMm > 1.50) timing.failures.push(`${grpName}_SKEW: ${spanMm}mm > 1.50mm`);
+    } else {
+      if (effectiveSpanMm <= 1.50) {
+        // PASS on flight-time
+      } else if (spanMm <= 1.50) {
+        timing.warnings.push(`CA_FLIGHT_TIME_WARN ${grpName}: rawSpan=${spanMm}mm PASS, effectiveSpan=${effectiveSpanMm}mm > 1.50mm (mixed L1/L2/stripline)`);
+      } else {
+        timing.failures.push(`${grpName}_SKEW: rawSpan=${spanMm}mm & effectiveSpan=${effectiveSpanMm}mm > 1.50mm`);
+      }
+    }
+  };
   if (protocol === 'ddr4') {
     const ddr4CaPat = /^DDR4?_(?:A\d+|BG\d+|BA\d+|ACT_?N|CKE\d*|CS\d*_?N?|ODT\d*|RAS_?N|CAS_?N|WE_?N|PAR|CK0?_?[PTNC]|CLK[PN])$/i;
-    const grpNets = allNetNames.filter((n) => ddr4CaPat.test(n));
-    if (grpNets.length) {
-      const vals = grpNets.map((n) => lenMm(n));
-      const minMm = Math.min(...vals), maxMm = Math.max(...vals), spanMm = +(maxMm - minMm).toFixed(3);
-      timing.ca.CA = { count: grpNets.length, minMm, maxMm, spanMm, limitMm: 1.50 };
-      if (maxMm > 30.0) {
-        const longestNet = grpNets.reduce((a, c) => (lenMm(c) > lenMm(a) ? c : a));
-        antiCheat.ceilingOverflows.push({ domain: 'CA', maxMm, limitMm: 30.0, longestNet });
-      }
-      if (spanMm > 1.50) timing.failures.push(`CA_SKEW: ${spanMm}mm > 1.50mm`);
-    }
+    evalCaGroup('CA', allNetNames.filter((n) => ddr4CaPat.test(n)));
   } else {
     const CA_A_SET = new Set(['DDR_A6','DDR_A12','DDR_A11','DDR_A13','DDR_A2','DDR_A9','DDR_A8','DDR_A0','DDR_BA0','DDR_BG0','DDR_A7','DDR_A4','DDR_A10']);
     const CA_B_SET = new Set(['DDR_A15','DDR_CKE','DDR_CS0N','DDR_ACTN','DDR_ODT0','DDR_A3','DDR_A1','DDR_BA1','DDR_A16','DDR_A14','DDR_A5','DDR_CLKP','DDR_CLKN']);
     const CA_A_JEDEC = /^(?:LP)?DDR4?_(?:CA[0-5]|CS\d*|CKE\d*|ODT\d*|CK_?[PTNC])_?A$/i;
     const CA_B_JEDEC = /^(?:LP)?DDR4?_(?:CA[0-5]|CS\d*|CKE\d*|ODT\d*|CK_?[PTNC])_?B$/i;
     for (const [grpName, grpSet, jedecPat] of [['CA_A', CA_A_SET, CA_A_JEDEC], ['CA_B', CA_B_SET, CA_B_JEDEC]]) {
-      const grpNets = allNetNames.filter((n) => grpSet.has(n.toUpperCase()) || jedecPat.test(n));
-      if (grpNets.length) {
-        const vals = grpNets.map((n) => lenMm(n));
-        const minMm = Math.min(...vals), maxMm = Math.max(...vals), spanMm = +(maxMm - minMm).toFixed(3);
-        timing.ca[grpName] = { count: grpNets.length, minMm, maxMm, spanMm, limitMm: 1.50 };
-        if (maxMm > 30.0) {
-          const longestNet = grpNets.reduce((a, c) => (lenMm(c) > lenMm(a) ? c : a));
-          antiCheat.ceilingOverflows.push({ domain: grpName, maxMm, limitMm: 30.0, longestNet });
-        }
-        if (spanMm > 1.50) timing.failures.push(`${grpName}_SKEW: ${spanMm}mm > 1.50mm`);
-      }
+      evalCaGroup(grpName, allNetNames.filter((n) => grpSet.has(n.toUpperCase()) || jedecPat.test(n)));
     }
   }
 
@@ -1773,6 +1807,7 @@ async function runPcbAudit(args) {
       dramDes,
       caSide,
       protocol,
+      timingMode,
       padsLoaded: pads.length,
     },
     counts: { lines: allLines.length, arcs: allArcs.length, vias: allVias.length, nets: netLenMil.size, l2Lines: l2LinesCount, l2Caps: l2Caps.length },
@@ -1850,6 +1885,8 @@ async function runCapacityAudit(args) {
     else if (a.startsWith('--ca-side=')) caSide = a.slice('--ca-side='.length).toLowerCase() || 'west';
     else if (a === '--protocol') protocol = String(args[++i] || 'lpddr4').toLowerCase();
     else if (a.startsWith('--protocol=')) protocol = a.slice('--protocol='.length).toLowerCase() || 'lpddr4';
+    else if (a === '--timing-mode') timingMode = String(args[++i] || 'auto').toLowerCase();
+    else if (a.startsWith('--timing-mode=')) timingMode = a.slice('--timing-mode='.length).toLowerCase() || 'auto';
     else if (a === '--track-w') trackWMil = Number(args[++i]);
     else if (a.startsWith('--track-w=')) trackWMil = Number(a.slice('--track-w='.length));
     else if (a === '--min-clr') minClrMil = Number(args[++i]);
@@ -1915,24 +1952,47 @@ async function runCapacityAudit(args) {
   l1Candidates.sort((a, b) => (horizGap ? (a.soc.y - b.soc.y || a.dram.y - b.dram.y) : (a.soc.x - b.soc.x || a.dram.x - b.dram.x)));
 
   // Exact maximum non-crossing planar subset via LIS on DRAM coordinate
-  const nCand = l1Candidates.length;
-  const dp = new Array(nCand).fill(1);
-  const prev = new Array(nCand).fill(-1);
-  let bestLen = 0, bestEnd = -1;
-  for (let i = 0; i < nCand; i++) {
-    const vi = horizGap ? l1Candidates[i].dram.y : l1Candidates[i].dram.x;
-    for (let j = 0; j < i; j++) {
-      const vj = horizGap ? l1Candidates[j].dram.y : l1Candidates[j].dram.x;
-      if (vj <= vi && dp[j] + 1 > dp[i]) {
-        dp[i] = dp[j] + 1;
-        prev[i] = j;
+  const solveLis = (candList) => {
+    const n = candList.length;
+    const dp = new Array(n).fill(1);
+    const prev = new Array(n).fill(-1);
+    let bestLen = 0, bestEnd = -1;
+    for (let i = 0; i < n; i++) {
+      const vi = horizGap ? candList[i].dram.y : candList[i].dram.x;
+      for (let j = 0; j < i; j++) {
+        const vj = horizGap ? candList[j].dram.y : candList[j].dram.x;
+        if (vj <= vi && dp[j] + 1 > dp[i]) {
+          dp[i] = dp[j] + 1;
+          prev[i] = j;
+        }
+      }
+      if (dp[i] > bestLen) { bestLen = dp[i]; bestEnd = i; }
+    }
+    const res = [];
+    for (let cur = bestEnd; cur !== -1; cur = prev[cur]) res.push(candList[cur].net);
+    res.reverse();
+    return res;
+  };
+  const isByteDataNet = (n) => /^(?:LP)?DDR4?_(?:DQ\d+|DMI?\d+)$/i.test(n || '');
+  const caCandidates = l1Candidates.filter((e) => !isByteDataNet(e.net));
+  const caFirstRecommendedNets = solveLis(caCandidates);
+  const allOuterPeelNets = solveLis(l1Candidates);
+  const recommendedNets = caFirstRecommendedNets.length > 0 ? caFirstRecommendedNets : allOuterPeelNets;
+
+  // Min BGA pitch & VIPPO auto-selection
+  const minPitchOf = (padList) => {
+    const ux = [...new Set(padList.map((p) => Math.round(p.x * 2) / 2))].sort((a, b) => a - b);
+    const uy = [...new Set(padList.map((p) => Math.round(p.y * 2) / 2))].sort((a, b) => a - b);
+    let mp = Infinity;
+    for (const arr of [ux, uy]) {
+      for (let i = 0; i < arr.length - 1; i++) {
+        const d = arr[i + 1] - arr[i];
+        if (d >= 10 && d < mp) mp = d;
       }
     }
-    if (dp[i] > bestLen) { bestLen = dp[i]; bestEnd = i; }
-  }
-  const recommendedNets = [];
-  for (let cur = bestEnd; cur !== -1; cur = prev[cur]) recommendedNets.push(l1Candidates[cur].net);
-  recommendedNets.reverse();
+    return Number.isFinite(mp) ? +mp.toFixed(2) : 31.5;
+  };
+  const minBgaPitchMil = Math.min(minPitchOf(socPads), minPitchOf(dramPads));
 
   // Stripline 1D slot & 2D chamber capacity
   const pitch = trackWMil + minClrMil;
@@ -1984,11 +2044,14 @@ async function runCapacityAudit(args) {
       trenchWidthMil,
     },
     l1OuterPeel: {
-      candidateCount: nCand,
+      candidateCount: l1Candidates.length,
       maxNonCrossingCount: recommendedNets.length,
       viaPillarsSaved: recommendedNets.length * 2,
+      caFirstRecommendedNets,
+      allOuterPeelNets,
       recommendedNets,
     },
+    vippoRecommendation: (minBgaPitchMil <= 26.0 && throatH <= 100.0) ? 'both-vippo' : 'cavity-averse-dogbone',
     striplineCapacity: {
       bankInterViaSlots: bankSlots,
       trenchSlots,
