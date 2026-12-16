@@ -5,7 +5,15 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "test": "node examples/test-declarative-circuit.js"
+    "test": "node src/rv1126-debug/verify-live-netlist.js",
+    "audit:offline": "node src/rv1126-debug/audit-all-nets.js",
+    "rv1126:init": "node src/rv1126-debug/create-project.js",
+    "rv1126:build": "node src/rv1126-debug/generate-all-6-pages.js",
+    "rv1126:page": "node src/rv1126-debug/generate-one-page.js",
+    "rv1126:crops": "node src/rv1126-debug/render-module-crops.js",
+    "pcb:build": "node src/rv1126-debug/generate-pcb.js",
+    "pcb:verify": "node src/rv1126-debug/verify-live-pcb.js",
+    "example:ams1117": "node examples/test-declarative-circuit.js"
   },
   "keywords": ["easyeda", "eda", "schematic", "declarative", "layout", "mcp"],
   "author": "Antigravity & User",

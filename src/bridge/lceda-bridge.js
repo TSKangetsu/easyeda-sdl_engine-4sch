@@ -74,14 +74,15 @@ export class LcedaBridge {
    * Invoke JavaScript snippet in session
    * Writes code to a temporary file to avoid command-line quoting issues
    */
-  async invoke(sessionId, code, args = {}) {
+  async invoke(sessionId, code, args = {}, timeout = 600000) {
     const tempFile = path.join(os.tmpdir(), `lceda_invoke_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.js`);
     try {
       fs.writeFileSync(tempFile, code, 'utf-8');
       const cliArgs = [
         'invoke',
         '--session', String(sessionId),
-        '--code-file', tempFile
+        '--code-file', tempFile,
+        '--timeout', String(timeout)
       ];
       if (args && Object.keys(args).length > 0) {
         cliArgs.push('--args', JSON.stringify(args));
