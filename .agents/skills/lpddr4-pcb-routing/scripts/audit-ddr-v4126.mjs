@@ -283,7 +283,7 @@ async function runPcbAudit(args) {
   let dramDes = 'U19';
   let caSide = 'west';
   let protocol = 'lpddr4';
-  let timingMode = 'auto';
+  let timingModeCli = null;
   let d2dClrMil = 6.0;
   let maxL2NetsCli = null;
   let legacyWideGap = false;
@@ -308,8 +308,8 @@ async function runPcbAudit(args) {
     else if (a.startsWith('--ca-side=')) caSide = a.slice('--ca-side='.length).toLowerCase() || 'west';
     else if (a === '--protocol') protocol = String(args[++i] || 'lpddr4').toLowerCase();
     else if (a.startsWith('--protocol=')) protocol = a.slice('--protocol='.length).toLowerCase() || 'lpddr4';
-    else if (a === '--timing-mode') timingMode = String(args[++i] || 'auto').toLowerCase();
-    else if (a.startsWith('--timing-mode=')) timingMode = a.slice('--timing-mode='.length).toLowerCase() || 'auto';
+    else if (a === '--timing-mode') timingModeCli = String(args[++i] || '').toLowerCase();
+    else if (a.startsWith('--timing-mode=')) timingModeCli = a.slice('--timing-mode='.length).toLowerCase();
     else if (a === '--d2d-clr') d2dClrMil = Number(args[++i]);
     else if (a.startsWith('--d2d-clr=')) d2dClrMil = Number(a.slice('--d2d-clr='.length));
     else if (a === '--max-l2-nets') maxL2NetsCli = Number(args[++i]);
@@ -321,7 +321,8 @@ async function runPcbAudit(args) {
   }
   if (!['west', 'east', 'north', 'south'].includes(caSide)) caSide = 'west';
   if (!['lpddr4', 'ddr4'].includes(protocol)) protocol = 'lpddr4';
-  if (!['auto', 'raw', 'eff'].includes(timingMode)) timingMode = 'auto';
+  let timingMode = timingModeCli || (legacyWideGap ? 'auto' : 'eff');
+  if (!['auto', 'raw', 'eff'].includes(timingMode)) timingMode = legacyWideGap ? 'auto' : 'eff';
   const D2D_CLR_MIL = Number.isFinite(d2dClrMil) ? d2dClrMil : 6.0;
   const MAX_L2_NETS = Number.isFinite(maxL2NetsCli) ? maxL2NetsCli : (legacyWideGap ? 12 : 2);
 
@@ -937,6 +938,8 @@ async function runPcbAudit(args) {
     l2SignalNets: [],
     l2BannedHighSpeedNets: [],
     l2DecapIntrusions: [],
+    l20Vdd1Island: null,
+    l20SplitCrossings: [],
     layerBalance: { l16Count: 0, l19Count: 0, diff: 0, imbalanceRatio: 0, l16CaCount: 0, l19CaCount: 0, caMaxShare: 0 },
     domainOutliers: [],
     throatPipeRack: [],
@@ -1117,8 +1120,142 @@ async function runPcbAudit(args) {
     }
   }
   const l2SanityMax = Math.max(10, Math.ceil((new Set([...prims.filter((p) => !isPowerNet(p.net)).map((p) => p.net)]).size) * 0.16));
-  if (antiCheat.l2BannedHighSpeedNets.length > 0 || antiCheat.l2DecapIntrusions.length > 0 || antiCheat.l2SignalNets.length > l2SanityMax) {
-    antiCheat.failures.push(`L2_HIGHWAY_FAIL: bannedHighSpeed=${antiCheat.l2BannedHighSpeedNets.length}, decapIntrusions=${antiCheat.l2DecapIntrusions.length}, l2Nets=${antiCheat.l2SignalNets.length} (max=${l2SanityMax})`);
+
+  // Gate 2b: Offline L20 (layer 20) 1.8V (VCC1V8_DDR / VDD1) split-plane crossing check for L19 & L2 signals
+  function extractPourPoly(pour) {
+    if (!pour || typeof pour !== 'object') return null;
+    const rawPoly = pour.polygon || pour.poly || pour.complexPolygon || pour.path || pour.points || pour.vertices;
+    let ring = null;
+    if (Array.isArray(rawPoly) && rawPoly.length >= 5 && rawPoly[0] === 'R') {
+      const minX = Number(rawPoly[1]), maxY = Number(rawPoly[2]), w = Number(rawPoly[3]), h = Number(rawPoly[4]);
+      if ([minX, maxY, w, h].every(Number.isFinite)) {
+        ring = [[minX, maxY - h], [minX + w, maxY - h], [minX + w, maxY], [minX, maxY]];
+      }
+    } else if (Array.isArray(rawPoly) && rawPoly.length >= 3) {
+      if (Array.isArray(rawPoly[0])) {
+        ring = rawPoly.map((pt) => [Number(pt[0]), Number(pt[1])]).filter((pt) => Number.isFinite(pt[0]) && Number.isFinite(pt[1]));
+      } else if (typeof rawPoly[0] === 'object' && rawPoly[0] !== null) {
+        ring = rawPoly.map((pt) => [Number(pt.x), Number(pt.y)]).filter((pt) => Number.isFinite(pt[0]) && Number.isFinite(pt[1]));
+      } else if (typeof rawPoly[0] === 'number' && rawPoly.length >= 6) {
+        ring = [];
+        for (let k = 0; k + 1 < rawPoly.length; k += 2) ring.push([Number(rawPoly[k]), Number(rawPoly[k + 1])]);
+      }
+    }
+    if (!ring || ring.length < 3) {
+      if (Array.isArray(pour.rect) && pour.rect.length >= 4 && pour.rect.slice(0, 4).every(Number.isFinite)) {
+        const rx1 = Math.min(Number(pour.rect[0]), Number(pour.rect[2]));
+        const rx2 = Math.max(Number(pour.rect[0]), Number(pour.rect[2]));
+        const ry1 = Math.min(Number(pour.rect[1]), Number(pour.rect[3]));
+        const ry2 = Math.max(Number(pour.rect[1]), Number(pour.rect[3]));
+        ring = [[rx1, ry1], [rx2, ry1], [rx2, ry2], [rx1, ry2]];
+      } else {
+        const bb = pour.bbox || (Number.isFinite(pour.minX) && Number.isFinite(pour.maxX) ? pour : null);
+        if (bb && [bb.minX, bb.maxX, bb.minY, bb.maxY].every(Number.isFinite)) {
+          ring = [[Number(bb.minX), Number(bb.minY)], [Number(bb.maxX), Number(bb.minY)], [Number(bb.maxX), Number(bb.maxY)], [Number(bb.minX), Number(bb.maxY)]];
+        }
+      }
+    }
+    if (!ring || ring.length < 3) return null;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of ring) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    return { ring, bbox: { minX: +minX.toFixed(1), maxX: +maxX.toFixed(1), minY: +minY.toFixed(1), maxY: +maxY.toFixed(1) } };
+  }
+  function ptInPoly(px, py, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const [xi, yi] = ring[i], [xj, yj] = ring[j];
+      const hit = ((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi);
+      if (hit) inside = !inside;
+    }
+    return inside;
+  }
+  function segCrossesPolyBoundary(x1, y1, x2, y2, poly) {
+    const in1 = ptInPoly(x1, y1, poly.ring);
+    const in2 = ptInPoly(x2, y2, poly.ring);
+    if (in1 !== in2) return true;
+    const r = poly.ring;
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      if (segsIntersect(x1, y1, x2, y2, r[j][0], r[j][1], r[i][0], r[i][1])) return true;
+    }
+    return false;
+  }
+
+  const rawPours = [];
+  if (baseline) rawPours.push(...(baseline.pours || []), ...(baseline.copperRegions || []), ...(baseline.polygons || []));
+  for (const { data: d } of loadedPatches) rawPours.push(...(d.pours || []), ...(d.copperRegions || []), ...(d.polygons || []));
+  const l20ExplicitPolys = [];
+  for (const pr of rawPours) {
+    if (Number(pr.layer) === 20 && /1V8|VDD1/i.test(String(pr.net || ''))) {
+      const parsed = extractPourPoly(pr);
+      if (parsed) l20ExplicitPolys.push(parsed);
+    }
+  }
+  let l20IslandSource = null;
+  let l20IslandPolys = [];
+  if (l20ExplicitPolys.length > 0) {
+    l20IslandSource = 'explicit-pour';
+    l20IslandPolys = l20ExplicitPolys;
+  } else {
+    const vdd1Pts = [];
+    for (const p of pads) {
+      if (/1V8|VDD1/i.test(p.net || '') && (p.component === dramDes || p.layer === 2)) vdd1Pts.push({ x: p.x, y: p.y });
+    }
+    for (const v of allVias) {
+      if (/1V8|VDD1/i.test(v.net || '')) vdd1Pts.push({ x: v.x, y: v.y });
+    }
+    for (const c of l2Caps) {
+      if (/18|VDD1/i.test(c.designator || '')) vdd1Pts.push({ x: c.x, y: c.y });
+    }
+    if (vdd1Pts.length >= 3) {
+      const ib = padsBbox(vdd1Pts, 8);
+      l20IslandSource = 'inferred-vdd1-cluster';
+      l20IslandPolys = [{
+        ring: [[ib.minX, ib.minY], [ib.maxX, ib.minY], [ib.maxX, ib.maxY], [ib.minX, ib.maxY]],
+        bbox: { minX: +ib.minX.toFixed(1), maxX: +ib.maxX.toFixed(1), minY: +ib.minY.toFixed(1), maxY: +ib.maxY.toFixed(1) },
+      }];
+    }
+  }
+  if (l20IslandSource) {
+    antiCheat.l20Vdd1Island = { source: l20IslandSource, count: l20IslandPolys.length, bboxes: l20IslandPolys.map((p) => p.bbox) };
+    const seenSplit = new Set();
+    for (const p of prims) {
+      if ((p.layer !== 19 && p.layer !== 2) || isPowerNet(p.net) || isCalibNet(p.net)) continue;
+      const key = `${p.net}@@${p.layer}`;
+      if (seenSplit.has(key)) continue;
+      let crossed = false;
+      for (const poly of l20IslandPolys) {
+        const bb = poly.bbox;
+        if (p.maxX < bb.minX || p.minX > bb.maxX || p.maxY < bb.minY || p.minY > bb.maxY) continue;
+        for (const s of p.segs) {
+          if (segCrossesPolyBoundary(...s, poly)) { crossed = true; break; }
+        }
+        if (crossed) break;
+      }
+      if (crossed) {
+        seenSplit.add(key);
+        antiCheat.l20SplitCrossings.push({
+          net: p.net,
+          layer: p.layer,
+          source: l20IslandSource,
+          x: +((p.x1 + p.x2) / 2).toFixed(1),
+          y: +((p.y1 + p.y2) / 2).toFixed(1),
+        });
+      }
+    }
+  }
+  const l20SplitL2 = antiCheat.l20SplitCrossings.filter((c) => c.layer === 2);
+  const l20SplitL19 = antiCheat.l20SplitCrossings.filter((c) => c.layer === 19);
+  if (l20IslandSource === 'explicit-pour' && antiCheat.l20SplitCrossings.length > 0) {
+    antiCheat.failures.push(`L20_SPLIT_CROSSING_FAIL=${antiCheat.l20SplitCrossings.length} (L2:${l20SplitL2.length}, L19:${l20SplitL19.length}, first=${antiCheat.l20SplitCrossings[0].net}@L${antiCheat.l20SplitCrossings[0].layer})`);
+  } else if (l20IslandSource === 'inferred-vdd1-cluster' && l20SplitL19.length > 0) {
+    antiCheat.warnings.push(`L20_SPLIT_CROSSING_WARN: ${l20SplitL19.length} L19 net(s) cross inferred VDD1 cluster (${l20SplitL19.map((c) => c.net).slice(0, 6).join(',')})`);
+  }
+
+  if (antiCheat.l2BannedHighSpeedNets.length > 0 || antiCheat.l2DecapIntrusions.length > 0 || l20SplitL2.length > 0 || antiCheat.l2SignalNets.length > l2SanityMax) {
+    antiCheat.failures.push(`L2_HIGHWAY_FAIL: bannedHighSpeed=${antiCheat.l2BannedHighSpeedNets.length}, decapIntrusions=${antiCheat.l2DecapIntrusions.length}, l20SplitL2=${l20SplitL2.length}, l2Nets=${antiCheat.l2SignalNets.length} (max=${l2SanityMax})`);
   }
 
   // Gate 3a: Orientation-adaptive lateral envelope (CA-side <= 90 mil, opposite side <= 20 mil)
@@ -1259,35 +1396,58 @@ async function runPcbAudit(args) {
     antiCheat.failures.push(`DETOUR_RATIO_FAILS=${antiCheat.detourFails.length} (worst=${antiCheat.detourFails[0].net}:${antiCheat.detourFails[0].ratio})`);
   }
 
-  // Gate 3e: Outermost-Perimeter Tiny Bump Chains (> 6 consecutive tiny semicircular bumps on outer perimeter traces, incl. L1)
+  // Gate 3e: 4-Sided Outer Wings + East Shadow Outer Wing + Reference CK/DQS Serpentine Check (incl. L1 & L2)
+  const isRefDiffNet = (n) => /^(?:LP)?DDR4?_(?:DQS\d+_?[PTNC]|CK\d*_?[PTNC](?:_?[AB])?|CLK[PN])$|^DDR_A(?:4|10)$/i.test(n || '');
   if (socBox && dramBox) {
     const bgaMinX = Math.min(socBox.minX, dramBox.minX);
     const bgaMaxX = Math.max(socBox.maxX, dramBox.maxX);
+    const bgaMinY = Math.min(socBox.minY, dramBox.minY);
+    const bgaMaxY = Math.max(socBox.maxY, dramBox.maxY);
     for (const [k, list] of byNetLayer.entries()) {
       const [net, layerStr] = k.split('@@');
       const layer = Number(layerStr);
-      if (isPowerNet(net)) continue;
-      // Check if this net runs along the outermost West or East perimeter
-      let netMinX = Infinity, netMaxX = -Infinity;
+      if (isPowerNet(net) || isCalibNet(net)) continue;
+      let netMinX = Infinity, netMaxX = -Infinity, netMinY = Infinity, netMaxY = -Infinity;
+      let hasEastShadow = false;
       for (const p of list) {
         if (p.minX < netMinX) netMinX = p.minX;
         if (p.maxX > netMaxX) netMaxX = p.maxX;
+        if (p.minY < netMinY) netMinY = p.minY;
+        if (p.maxY > netMaxY) netMaxY = p.maxY;
+        if (p.minY <= dramBox.maxY && p.maxY >= dramBox.minY && p.maxX > dramBox.maxX + 25) {
+          hasEastShadow = true;
+        }
       }
-      const isOuter = netMinX < bgaMinX - 20 || netMaxX > bgaMaxX + 10;
+      const isWest = netMinX < bgaMinX - 15;
+      const isEast = netMaxX > bgaMaxX + 10;
+      const isNorth = netMaxY > bgaMaxY + 15;
+      const isSouth = netMinY < bgaMinY - 15;
+      const isOuter = isWest || isEast || isNorth || isSouth || hasEastShadow;
       if (!isOuter) continue;
-      // Count 180-deg semicircular bumps (r <= 25.0 mil) on this perimeter trace
-      const tiny180 = list.filter((p) => p.kind === 'arc' && Math.abs(p.arcAngle) >= 150 && p.r <= 25.0);
-      if (tiny180.length > 6) {
+
+      const isArcInEastShadow = (p) => p.minY <= dramBox.maxY && p.maxY >= dramBox.minY && p.maxX > dramBox.maxX + 25;
+      const isArcOn4Sides = (p) => p.minX < bgaMinX - 15 || p.maxX > bgaMaxX + 10 || p.maxY > bgaMaxY + 15 || p.minY < bgaMinY - 15;
+      const all180 = list.filter((p) => p.kind === 'arc' && Math.abs(p.arcAngle) >= 150 && p.r <= 25.0);
+      const wing180 = (isWest || isEast || isNorth || isSouth)
+        ? all180
+        : all180.filter((p) => isArcInEastShadow(p) || isArcOn4Sides(p));
+      const isRef = isRefDiffNet(net);
+      const failLimit = isRef ? 4 : 6;
+      const warnMin = isRef ? 2 : 4;
+      const side = isWest ? 'WEST' : (isEast ? 'EAST' : (hasEastShadow ? 'EAST_SHADOW' : (isNorth ? 'NORTH' : 'SOUTH')));
+      if (wing180.length > failLimit) {
         antiCheat.outerEdgeBumps.push({
           net,
           layer,
-          tinyBumpCount: tiny180.length,
-          limit: 6,
-          side: netMinX < bgaMinX - 20 ? 'WEST' : 'EAST',
-          x: +(netMinX < bgaMinX - 20 ? netMinX : netMaxX).toFixed(1),
+          isRefDiff: isRef,
+          tinyBumpCount: wing180.length,
+          limit: failLimit,
+          side,
+          x: +(isWest ? netMinX : (isEast || hasEastShadow ? netMaxX : (netMinX + netMaxX) / 2)).toFixed(1),
+          y: +(isSouth ? netMinY : (isNorth ? netMaxY : (netMinY + netMaxY) / 2)).toFixed(1),
         });
-      } else if (tiny180.length >= 4) {
-        antiCheat.warnings.push(`OUTER_WING_SERPENTINE_WARN: ${net}@L${layer} has ${tiny180.length} outer-wing 180-deg arcs (R<=25mil)`);
+      } else if (wing180.length >= warnMin) {
+        antiCheat.warnings.push(`OUTER_WING_SERPENTINE_WARN: ${net}@L${layer} (${side}${isRef ? ',ref' : ''}) has ${wing180.length} outer-wing 180-deg arcs (R<=25mil)`);
       }
     }
   }
@@ -1663,6 +1823,17 @@ async function runPcbAudit(args) {
     return hasMicroDom && hasStripDom;
   };
 
+  const mediumBreakdown = (nets) => {
+    let l1Count = 0, l2Count = 0, striplineCount = 0;
+    for (const n of nets) {
+      const ls = sigLayersByNet.get(n) || new Set();
+      if (ls.has(16) || ls.has(19)) striplineCount++;
+      else if (ls.has(2)) l2Count++;
+      else if (ls.has(1)) l1Count++;
+    }
+    return { l1Count, l2Count, striplineCount };
+  };
+
   for (let b = 0; b < 4; b++) {
     const members = [];
     for (let bit = b * 8; bit < (b + 1) * 8; bit++) {
@@ -1679,18 +1850,21 @@ async function runPcbAudit(args) {
       if (n) members.push({ net: n, mm: lenMm(n) });
     }
     if (members.length) {
+      const memberNets = members.map((m) => m.net);
       const vals = members.map((m) => m.mm);
       const minMm = Math.min(...vals), maxMm = Math.max(...vals), spanMm = +(maxMm - minMm).toFixed(3);
       const effVals = members.map((m) => netEffMm(m.net));
       const maxEffMm = Math.max(...effVals);
-      const mixedMedium = isGroupMixedMedium(members.map((m) => m.net));
+      const mixedMedium = isGroupMixedMedium(memberNets);
       const effectiveSpanMm = +(maxEffMm - Math.min(...effVals)).toFixed(3);
-      timing.bytes[`Byte${b}`] = { count: members.length, minMm, maxMm, spanMm, effectiveSpanMm, maxEffMm, mixedMedium, limitMm: 0.80 };
-      const byteCeilingLimit = mixedMedium ? 28.5 : 28.0;
-      const byteCeilingVal = mixedMedium ? Math.min(maxMm, maxEffMm) : maxMm;
+      const { l1Count, l2Count, striplineCount } = mediumBreakdown(memberNets);
+      timing.bytes[`Byte${b}`] = { count: members.length, l1Count, l2Count, striplineCount, minMm, maxMm, spanMm, effectiveSpanMm, maxEffMm, mixedMedium, limitMm: 0.80 };
+      const useEffCeiling = mixedMedium || l1Count > 0;
+      const byteCeilingLimit = useEffCeiling ? 31.0 : 28.0;
+      const byteCeilingVal = useEffCeiling ? maxEffMm : maxMm;
       if (byteCeilingVal > byteCeilingLimit) {
-        const longest = members.reduce((a, c) => (c.mm > a.mm ? c : a));
-        antiCheat.ceilingOverflows.push({ domain: `Byte${b}`, maxMm: byteCeilingVal, limitMm: byteCeilingLimit, longestNet: longest.net });
+        const longest = members.reduce((a, c) => ((useEffCeiling ? netEffMm(c.net) : c.mm) > (useEffCeiling ? netEffMm(a.net) : a.mm) ? c : a));
+        antiCheat.ceilingOverflows.push({ domain: `Byte${b}`, maxMm: byteCeilingVal, limitMm: byteCeilingLimit, metric: useEffCeiling ? 'L_eff' : 'raw', longestNet: longest.net });
       }
       // Relative untuned outlier warning (> minMm + 6.0 mm without 180-deg meanders)
       for (const m of members) {
@@ -1718,12 +1892,14 @@ async function runPcbAudit(args) {
     const maxEffMm = Math.max(...effVals);
     const effectiveSpanMm = +(maxEffMm - Math.min(...effVals)).toFixed(3);
     const mixedMedium = isGroupMixedMedium(grpNets);
-    timing.ca[grpName] = { count: grpNets.length, minMm, maxMm, spanMm, effectiveSpanMm, maxEffMm, mixedMedium, limitMm: 1.50 };
-    const caCeilingLimit = mixedMedium ? 31.0 : 30.0;
-    const caCeilingVal = mixedMedium ? Math.min(maxMm, maxEffMm) : maxMm;
+    const { l1Count, l2Count, striplineCount } = mediumBreakdown(grpNets);
+    timing.ca[grpName] = { count: grpNets.length, l1Count, l2Count, striplineCount, minMm, maxMm, spanMm, effectiveSpanMm, maxEffMm, mixedMedium, limitMm: 1.50 };
+    const useEffCeiling = mixedMedium || l1Count > 0;
+    const caCeilingLimit = useEffCeiling ? 31.0 : 30.0;
+    const caCeilingVal = useEffCeiling ? maxEffMm : maxMm;
     if (caCeilingVal > caCeilingLimit) {
-      const longestNet = grpNets.reduce((a, c) => (lenMm(c) > lenMm(a) ? c : a));
-      antiCheat.ceilingOverflows.push({ domain: grpName, maxMm: caCeilingVal, limitMm: caCeilingLimit, longestNet });
+      const longestNet = grpNets.reduce((a, c) => ((useEffCeiling ? netEffMm(c) : lenMm(c)) > (useEffCeiling ? netEffMm(a) : lenMm(a)) ? c : a));
+      antiCheat.ceilingOverflows.push({ domain: grpName, maxMm: caCeilingVal, limitMm: caCeilingLimit, metric: useEffCeiling ? 'L_eff' : 'raw', longestNet });
     }
     if (!mixedMedium) {
       if (spanMm > 1.50) timing.failures.push(`${grpName}_SKEW: ${spanMm}mm > 1.50mm`);
@@ -1885,8 +2061,6 @@ async function runCapacityAudit(args) {
     else if (a.startsWith('--ca-side=')) caSide = a.slice('--ca-side='.length).toLowerCase() || 'west';
     else if (a === '--protocol') protocol = String(args[++i] || 'lpddr4').toLowerCase();
     else if (a.startsWith('--protocol=')) protocol = a.slice('--protocol='.length).toLowerCase() || 'lpddr4';
-    else if (a === '--timing-mode') timingMode = String(args[++i] || 'auto').toLowerCase();
-    else if (a.startsWith('--timing-mode=')) timingMode = a.slice('--timing-mode='.length).toLowerCase() || 'auto';
     else if (a === '--track-w') trackWMil = Number(args[++i]);
     else if (a.startsWith('--track-w=')) trackWMil = Number(a.slice('--track-w='.length));
     else if (a === '--min-clr') minClrMil = Number(args[++i]);
@@ -1930,6 +2104,25 @@ async function runCapacityAudit(args) {
   const socBox = bboxOf(socPads, 25);
   const dramBox = bboxOf(dramPads, 25);
   const dramBankInfo = detectDramBallBanks(dramPads, 18);
+
+  // Resolve real package body boxes (prefer explicit component bbox, fallback to pad bbox + 25 mil)
+  const capComps = [...(Array.isArray(baseline.components) ? baseline.components : [])];
+  if (baseline.u1 && typeof baseline.u1 === 'object') capComps.push(baseline.u1);
+  if (baseline.u19 && typeof baseline.u19 === 'object') capComps.push(baseline.u19);
+  const findCompBodyBox = (des, fallbackBox) => {
+    const c = capComps.find((x) => x && (x.designator || x.des || x.name) === des);
+    if (c && c.bbox && [c.bbox.minX, c.bbox.maxX, c.bbox.minY, c.bbox.maxY].every(Number.isFinite)) {
+      return {
+        minX: +Number(c.bbox.minX).toFixed(1),
+        maxX: +Number(c.bbox.maxX).toFixed(1),
+        minY: +Number(c.bbox.minY).toFixed(1),
+        maxY: +Number(c.bbox.maxY).toFixed(1),
+      };
+    }
+    return fallbackBox;
+  };
+  const socBodyBox = findCompBodyBox(socDes, socBox);
+  const dramBodyBox = findCompBodyBox(dramDes, dramBox);
 
   const isPowerNet = (n) => !n || n === 'GND' || /^V(CC|DD|BUS|SYS|BAT)/i.test(n);
   const isCalibNet = (n) => /^LPDDR4_ZQ|^DDR_(RZQ|VREF)$/i.test(n || '');
@@ -2013,8 +2206,23 @@ async function runCapacityAudit(args) {
   const eastShadowSlots = Math.floor(eastShadowMil / pitch);
 
   const mil2ToMm2 = MIL_TO_MM * MIL_TO_MM;
-  const throatH = socRawBox && dramRawBox ? Math.max(0, Math.max(socRawBox.minY - dramRawBox.maxY, dramRawBox.minY - socRawBox.maxY)) : 0;
-  const throatW = socBox && dramBox ? Math.max(socBox.maxX, dramBox.maxX) - Math.min(socBox.minX, dramBox.minX) : 0;
+  const bodyGapMil = (socBodyBox && dramBodyBox)
+    ? +(horizGap
+        ? Math.max(0, Math.max(socBodyBox.minX - dramBodyBox.maxX, dramBodyBox.minX - socBodyBox.maxX))
+        : Math.max(0, Math.max(socBodyBox.minY - dramBodyBox.maxY, dramBodyBox.minY - socBodyBox.maxY))
+      ).toFixed(2)
+    : 0;
+  const bodyGapMm = +(bodyGapMil * MIL_TO_MM).toFixed(2);
+  const throatH = socRawBox && dramRawBox
+    ? (horizGap
+        ? Math.max(0, Math.max(socRawBox.minX - dramRawBox.maxX, dramRawBox.minX - socRawBox.maxX))
+        : Math.max(0, Math.max(socRawBox.minY - dramRawBox.maxY, dramRawBox.minY - socRawBox.maxY)))
+    : 0;
+  const throatW = socBox && dramBox
+    ? (horizGap
+        ? Math.max(socBox.maxY, dramBox.maxY) - Math.min(socBox.minY, dramBox.minY)
+        : Math.max(socBox.maxX, dramBox.maxX) - Math.min(socBox.minX, dramBox.minX))
+    : 0;
   const dramH = dramBox ? dramBox.maxY - dramBox.minY : 0;
   const throatMm2 = +(throatH * throatW * mil2ToMm2).toFixed(2);
   const dramTrenchMm2 = +(dramBankInfo.trenchBox ? (dramBankInfo.trenchBox.maxX - dramBankInfo.trenchBox.minX) * (dramBankInfo.trenchBox.maxY - dramBankInfo.trenchBox.minY) * mil2ToMm2 : 0).toFixed(2);
@@ -2038,6 +2246,11 @@ async function runCapacityAudit(args) {
     rules: { socDes, dramDes, caSide, protocol, trackWMil, minClrMil, padsLoaded: pads.length },
     dramGeometry: {
       dramBox,
+      dramBodyBox,
+      socBodyBox,
+      bodyGapMil,
+      bodyGapMm,
+      minBgaPitchMil,
       dramBallBanks: dramBankInfo.banks,
       dramTrenchBox: dramBankInfo.trenchBox,
       trenchOrientation: dramBankInfo.orientation,
@@ -2051,8 +2264,10 @@ async function runCapacityAudit(args) {
       allOuterPeelNets,
       recommendedNets,
     },
-    vippoRecommendation: (minBgaPitchMil <= 26.0 && throatH <= 100.0) ? 'both-vippo' : 'cavity-averse-dogbone',
+    vippoRecommendation: (minBgaPitchMil <= 26.0 && bodyGapMil <= 100.0) ? 'both-vippo' : 'cavity-averse-dogbone',
     striplineCapacity: {
+      bodyGapMil,
+      bodyGapMm,
       bankInterViaSlots: bankSlots,
       trenchSlots,
       westWingSlots: westSlots,

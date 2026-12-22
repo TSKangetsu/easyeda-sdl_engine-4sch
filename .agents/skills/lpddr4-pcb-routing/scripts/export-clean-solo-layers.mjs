@@ -9,9 +9,11 @@
  *
  * Features:
  *   - Connects via LcedaBridge; NEVER calls eda.pcb_Drc.check() (keeps canvas free of DRC markers).
- *   - Optional --reset-drc-markers closes & re-opens the active PCB tab to clear stale DRC markers.
- *   - Hides internal pour layers (15, 17, 18, 20), ratline layer, and any DRC/marker layers.
- *   - Zooms to --focus components (if specified), exports composite-signals.png and solo-L<id>.png.
+ *   - Optional --reset-drc-markers saves, closes, re-opens, and activates the active PCB tab to clear stale DRC markers.
+ *   - Uses scalar setLayerVisible(lid) / setLayerInvisible(lid) calls and selectLayer(lyr).
+ *   - Hides internal pour layers (15, 17, 18, 20), ratline layer, and any DRC/marker layers (unless explicitly targeted in solo-L<id>.png).
+ *   - Zooms to --focus components via pcb_PrimitiveComponent + pcb_SelectControl + zoomToSelectedPrimitives (fallback: zoomToBoardOutline).
+ *   - Captures Blob PNG via dmt_EditorControl.getCurrentRenderedAreaImage() -> arrayBuffer -> base64, failing fast (exit 2) if 0 PNGs exported.
  *   - Always restores original layer visibilities and zoom in finally.
  */
 
@@ -56,25 +58,50 @@ if (!s) {
   process.exit(1);
 }
 
-// Optional PCB tab switch or DRC-marker reset
+// Optional PCB tab switch or DRC-marker reset (NEVER calls eda.pcb_Drc.check)
 if (pcbFilter || resetDrcMarkers) {
   await b.invoke(s.sessionId, `
-    const cur = await eda.dmt_Pcb.getCurrentPcbInfo();
+    const cur = await eda.dmt_Pcb.getCurrentPcbInfo().catch(() => null);
     const target = ${JSON.stringify(pcbFilter)};
     const doReset = ${JSON.stringify(resetDrcMarkers)};
     let uuid = cur ? cur.uuid : null;
     if (target && eda.dmt_Pcb.getAllPcbsInfo) {
       const all = (await eda.dmt_Pcb.getAllPcbsInfo()) || [];
-      const hit = all.find(p => p.uuid === target || (p.name && p.name.includes(target)));
+      const hit = all.find(p => p && (
+        p.uuid === target ||
+        (p.name && p.name.includes(target)) ||
+        (p.parentBoardName && p.parentBoardName.includes(target))
+      ));
       if (hit) uuid = hit.uuid;
     }
-    if (doReset && uuid && eda.dmt_EditorControl && eda.dmt_EditorControl.closeDocument) {
-      await eda.dmt_EditorControl.closeDocument(uuid).catch(() => {});
-      await new Promise(r => setTimeout(r, 400));
-    }
-    if (uuid && eda.dmt_EditorControl && eda.dmt_EditorControl.openDocument) {
-      await eda.dmt_EditorControl.openDocument(uuid).catch(() => {});
-      await new Promise(r => setTimeout(r, 600));
+    const split = (eda.dmt_EditorControl && eda.dmt_EditorControl.getSplitScreenTree)
+      ? await eda.dmt_EditorControl.getSplitScreenTree().catch(() => null)
+      : null;
+    const hitTab = split && Array.isArray(split.tabs)
+      ? split.tabs.find(t => t && uuid && String(t.tabId || '').startsWith(uuid + '@'))
+      : null;
+
+    if (doReset && uuid) {
+      if (eda.pcb_Document && eda.pcb_Document.save) {
+        await eda.pcb_Document.save().catch(() => {});
+      }
+      if (hitTab && hitTab.tabId && eda.dmt_EditorControl && eda.dmt_EditorControl.closeDocument) {
+        await eda.dmt_EditorControl.closeDocument(hitTab.tabId).catch(() => {});
+        await new Promise(r => setTimeout(r, 400));
+      }
+      if (eda.dmt_EditorControl && eda.dmt_EditorControl.openDocument) {
+        const newTabId = await eda.dmt_EditorControl.openDocument(uuid).catch(() => null);
+        if (newTabId && eda.dmt_EditorControl.activateDocument) {
+          await eda.dmt_EditorControl.activateDocument(newTabId).catch(() => {});
+        }
+        await new Promise(r => setTimeout(r, 600));
+      }
+    } else if (uuid && eda.dmt_EditorControl) {
+      const tabId = (hitTab && hitTab.tabId) || (eda.dmt_EditorControl.openDocument ? await eda.dmt_EditorControl.openDocument(uuid).catch(() => null) : null);
+      if (tabId && eda.dmt_EditorControl.activateDocument) {
+        await eda.dmt_EditorControl.activateDocument(tabId).catch(() => {});
+        await new Promise(r => setTimeout(r, 500));
+      }
     }
     return { uuid };
   `);
@@ -84,27 +111,51 @@ if (pcbFilter || resetDrcMarkers) {
 const origLayersRes = await b.invoke(s.sessionId, `
   const all = (await eda.pcb_Layer.getAllLayers()) || [];
   return all.map(l => ({
-    id: l.id ?? l.layerId,
-    name: l.name || '',
-    visible: Boolean(l.layerStatus === 1 || l.visible === true),
-  }));
+    id: Number(l.id ?? l.layerId),
+    name: String(l.name || ''),
+    visible: Boolean(l.layerStatus === 1 || l.visible === true || l.isVisible === true),
+  })).filter(l => Number.isFinite(l.id));
 `);
 const origLayers = (origLayersRes && origLayersRes.ok && Array.isArray(origLayersRes.value)) ? origLayersRes.value : [];
 
-const HIDE_ALWAYS = new Set([15, 17, 18, 20]);
+const HIDE_ALWAYS = [15, 17, 18, 20];
+const HIDE_ALWAYS_SET = new Set(HIDE_ALWAYS);
+const compositeLayers = signalLayers.filter((id) => !HIDE_ALWAYS_SET.has(id));
+const compositeShow = compositeLayers.length > 0 ? compositeLayers : signalLayers;
 const exported = [];
 
 async function saveCanvasPng(filePath) {
   const res = await b.invoke(s.sessionId, `
-    if (eda.dmt_EditorControl && eda.dmt_EditorControl.getCurrentDocumentImage) {
-      const img = await eda.dmt_EditorControl.getCurrentDocumentImage();
-      return { base64: typeof img === 'string' ? img : (img && img.data) || null };
+    const toBase64 = async (img) => {
+      if (!img) return null;
+      if (typeof img === 'string') {
+        const idx = img.indexOf('base64,');
+        return idx >= 0 ? img.slice(idx + 7) : img;
+      }
+      if (img.arrayBuffer) {
+        const buf = await img.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.byteLength; i += 8192) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + 8192, bytes.byteLength)));
+        }
+        return btoa(bin);
+      }
+      if (typeof img.data === 'string') {
+        const idx = img.data.indexOf('base64,');
+        return idx >= 0 ? img.data.slice(idx + 7) : img.data;
+      }
+      return null;
+    };
+
+    let img = null;
+    if (eda.dmt_EditorControl && eda.dmt_EditorControl.getCurrentRenderedAreaImage) {
+      img = await eda.dmt_EditorControl.getCurrentRenderedAreaImage().catch(() => null);
     }
-    if (eda.pcb_Document && eda.pcb_Document.exportToImage) {
-      const img = await eda.pcb_Document.exportToImage({ format: 'png' });
-      return { base64: typeof img === 'string' ? img : (img && img.data) || null };
+    if (!img && eda.dmt_EditorControl && eda.dmt_EditorControl.getCurrentDocumentImage) {
+      img = await eda.dmt_EditorControl.getCurrentDocumentImage().catch(() => null);
     }
-    return { base64: null };
+    return { base64: await toBase64(img) };
   `);
   const raw = res && res.ok && res.value && res.value.base64;
   if (raw) {
@@ -115,65 +166,99 @@ async function saveCanvasPng(filePath) {
 }
 
 try {
-  // Hide internal pour layers, ratlines, and DRC/marker layers; focus zoom
+  // Hide internal pour layers, ratlines, and DRC/marker layers; show composite signal layers; focus zoom
   await b.invoke(s.sessionId, `
     const all = (await eda.pcb_Layer.getAllLayers()) || [];
+    const hideAlways = ${JSON.stringify(HIDE_ALWAYS)};
+    const showIds = ${JSON.stringify(compositeShow)};
     const hideIds = [];
-    const showIds = ${JSON.stringify(signalLayers)};
     for (const l of all) {
       const id = Number(l.id ?? l.layerId);
+      if (!Number.isFinite(id)) continue;
       const name = String(l.name || '');
-      if (${JSON.stringify([...HIDE_ALWAYS])}.includes(id) || /ratline|flyline|drc|error|marker/i.test(name)) {
-        hideIds.push(id);
+      if (hideAlways.includes(id) || /ratline|flyline|drc|error|marker/i.test(name)) {
+        if (!showIds.includes(id)) hideIds.push(id);
       }
     }
-    if (hideIds.length && eda.pcb_Layer.setLayerInvisible) {
-      await eda.pcb_Layer.setLayerInvisible(hideIds);
+    for (const lid of hideIds) {
+      await eda.pcb_Layer.setLayerInvisible(lid).catch(() => {});
     }
-    if (showIds.length && eda.pcb_Layer.setLayerVisible) {
-      await eda.pcb_Layer.setLayerVisible(showIds);
+    if (showIds.length > 0 && eda.pcb_Layer.selectLayer) {
+      await eda.pcb_Layer.selectLayer(showIds[0]).catch(() => {});
     }
+    for (const lid of showIds) {
+      await eda.pcb_Layer.setLayerVisible(lid).catch(() => {});
+    }
+
     const focus = ${JSON.stringify(focusComps)};
-    if (focus.length && eda.pcb_PrimitivePad && eda.dmt_EditorControl && eda.dmt_EditorControl.zoomToRegion) {
-      const pads = (await eda.pcb_PrimitivePad.getAll()) || [];
-      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      for (const p of pads) {
-        const comp = String((p.getState_Component ? p.getState_Component() : p.component) || '');
-        if (!focus.includes(comp)) continue;
-        const x = Number(p.getState_X ? p.getState_X() : p.x);
-        const y = Number(p.getState_Y ? p.getState_Y() : p.y);
-        if (x < minX) minX = x; if (x > maxX) maxX = x;
-        if (y < minY) minY = y; if (y > maxY) maxY = y;
+    let zoomed = false;
+    if (focus.length > 0 && eda.pcb_PrimitiveComponent && eda.pcb_SelectControl && eda.dmt_EditorControl) {
+      const allComps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+      const idByDes = {};
+      for (const comp of allComps) {
+        if (comp && comp.getState_Designator && comp.getState_PrimitiveId) {
+          idByDes[comp.getState_Designator()] = comp.getState_PrimitiveId();
+        }
       }
-      if (Number.isFinite(minX)) {
-        await eda.dmt_EditorControl.zoomToRegion(minX - 120, maxX + 120, minY - 120, maxY + 120);
+      const ids = focus.map(d => idByDes[d]).filter(Boolean);
+      await eda.pcb_SelectControl.clearSelected().catch(() => {});
+      if (ids.length > 0) {
+        await eda.pcb_SelectControl.doSelectPrimitives(ids).catch(() => {});
+        await eda.dmt_EditorControl.zoomToSelectedPrimitives().catch(() => {});
+        await eda.pcb_SelectControl.clearSelected().catch(() => {});
+        zoomed = true;
       }
     }
-    return { ok: true };
+    if (!zoomed && eda.pcb_Document && eda.pcb_Document.zoomToBoardOutline) {
+      await eda.pcb_Document.zoomToBoardOutline().catch(() => {});
+    }
+    await new Promise(r => setTimeout(r, 500));
+    return { zoomed, hideCount: hideIds.length, showIds };
   `);
 
   // 1. Export composite-signals.png
   await saveCanvasPng(path.join(outDir, 'composite-signals.png'));
 
-  // 2. Export solo-L<id>.png for each requested signal layer
+  // 2. Export solo-L<id>.png for each requested layer (allowing explicit plane layers such as L20)
   for (const lyr of signalLayers) {
-    const others = signalLayers.filter((x) => x !== lyr);
+    const hideForSolo = [...new Set([...signalLayers, ...HIDE_ALWAYS])].filter((x) => x !== lyr);
     await b.invoke(s.sessionId, `
-      if (eda.pcb_Layer.setLayerInvisible) await eda.pcb_Layer.setLayerInvisible(${JSON.stringify(others)});
-      if (eda.pcb_Layer.setLayerVisible) await eda.pcb_Layer.setLayerVisible([${lyr}]);
+      const all = (await eda.pcb_Layer.getAllLayers()) || [];
+      const hideIds = new Set(${JSON.stringify(hideForSolo)});
+      for (const l of all) {
+        const id = Number(l.id ?? l.layerId);
+        const name = String(l.name || '');
+        if (Number.isFinite(id) && id !== ${lyr} && /ratline|flyline|drc|error|marker/i.test(name)) {
+          hideIds.add(id);
+        }
+      }
+      for (const lid of hideIds) {
+        await eda.pcb_Layer.setLayerInvisible(lid).catch(() => {});
+      }
+      if (eda.pcb_Layer.selectLayer) {
+        await eda.pcb_Layer.selectLayer(${lyr}).catch(() => {});
+      }
+      await eda.pcb_Layer.setLayerVisible(${lyr}).catch(() => {});
+      await new Promise(r => setTimeout(r, 500));
       return { active: ${lyr} };
     `);
     await saveCanvasPng(path.join(outDir, `solo-L${lyr}.png`));
   }
 } finally {
-  // Always restore original layer visibilities & zoom
+  // Always restore original layer visibilities & zoom using scalar calls
   await b.invoke(s.sessionId, `
     const orig = ${JSON.stringify(origLayers)};
     const toShow = orig.filter(l => l.visible).map(l => l.id);
     const toHide = orig.filter(l => !l.visible).map(l => l.id);
-    if (toShow.length && eda.pcb_Layer.setLayerVisible) await eda.pcb_Layer.setLayerVisible(toShow);
-    if (toHide.length && eda.pcb_Layer.setLayerInvisible) await eda.pcb_Layer.setLayerInvisible(toHide);
-    if (eda.dmt_EditorControl && eda.dmt_EditorControl.zoomToAllPrimitives) {
+    for (const lid of toShow) {
+      await eda.pcb_Layer.setLayerVisible(lid).catch(() => {});
+    }
+    for (const lid of toHide) {
+      await eda.pcb_Layer.setLayerInvisible(lid).catch(() => {});
+    }
+    if (eda.pcb_Document && eda.pcb_Document.zoomToBoardOutline) {
+      await eda.pcb_Document.zoomToBoardOutline().catch(() => {});
+    } else if (eda.dmt_EditorControl && eda.dmt_EditorControl.zoomToAllPrimitives) {
       await eda.dmt_EditorControl.zoomToAllPrimitives().catch(() => {});
     }
     return { restored: orig.length };
@@ -181,3 +266,7 @@ try {
 }
 
 console.log(JSON.stringify({ session: s.title, outDir, signalLayers, exported }, null, 2));
+if (exported.length === 0) {
+  console.error('ERROR: 0 PNGs were exported. Verify EasyEDA Pro active PCB tab and rendering API.');
+  process.exit(2);
+}

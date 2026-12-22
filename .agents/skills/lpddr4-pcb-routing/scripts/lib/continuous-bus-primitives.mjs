@@ -124,13 +124,23 @@ export function segToSegDist(x1, y1, x2, y2, x3, y3, x4, y4) {
 }
 
 function normPad(pad) {
-  const rx = Number(pad.rx ?? (pad.width ? pad.width / 2 : (pad.w ? pad.w / 2 : (pad.diameter ? pad.diameter / 2 : 7.0))));
-  const ry = Number(pad.ry ?? (pad.height ? pad.height / 2 : (pad.h ? pad.h / 2 : (pad.diameter ? pad.diameter / 2 : rx))));
+  const rx = Number(pad.rx ?? (pad.pw ? pad.pw / 2 : (pad.width ? pad.width / 2 : (pad.w ? pad.w / 2 : (pad.diameter ? pad.diameter / 2 : 7.0)))));
+  const ry = Number(pad.ry ?? (pad.ph ? pad.ph / 2 : (pad.height ? pad.height / 2 : (pad.h ? pad.h / 2 : (pad.diameter ? pad.diameter / 2 : rx)))));
+  const layer = Number(pad.layer ?? 1);
+  const compName = String(pad.component ?? pad.designator ?? pad.des ?? '');
   const rawShape = Array.isArray(pad.shape) ? pad.shape[0] : pad.shape;
-  const shape = String(rawShape || (Math.abs(rx - ry) < 0.05 ? 'ELLIPSE' : 'OVAL')).toUpperCase();
+  const up = String(rawShape || '').toUpperCase();
+  const nonSquare = Math.abs(rx - ry) >= 0.05;
+  const is2PinPassive = /^(?:C|R|L|FB)/i.test(compName) || (layer === 2 && !pad.isBga && nonSquare);
+  let shape;
+  if (is2PinPassive && (!up || up === 'OVAL' || (up === 'ELLIPSE' && nonSquare))) {
+    shape = 'RECT';
+  } else {
+    shape = up || (nonSquare ? 'OVAL' : 'ELLIPSE');
+  }
   const isRound = (shape === 'CIRCLE' || shape === 'ELLIPSE' || shape === 'OVAL') && Math.abs(rx - ry) < 0.1;
   const rotation = Number(pad.rotation ?? pad.rot ?? 0);
-  return { x: Number(pad.x), y: Number(pad.y), rx, ry, shape, isRound, rotation, layer: Number(pad.layer ?? 1), isThrough: Boolean(pad.isThrough || pad.layer === 11), net: pad.net || '' };
+  return { x: Number(pad.x), y: Number(pad.y), rx, ry, shape, isRound, rotation, layer, isThrough: Boolean(pad.isThrough || layer === 11), net: pad.net || '' };
 }
 
 export function ptToPadEdgeDist(px, py, rawPad) {
@@ -463,7 +473,7 @@ function bevelSharp90Corners(points, defaultCham = 12.0) {
   return compressPolyline(pts);
 }
 
-function makeArcAtVertex(P1, V, P2, R, layer, net, width) {
+function makeArcAtVertex(P1, V, P2, R, layer, net, width, maxFrac1 = 0.49, maxFrac2 = 0.49) {
   const v1x = P1.x - V.x, v1y = P1.y - V.y, l1 = Math.hypot(v1x, v1y);
   const v2x = P2.x - V.x, v2y = P2.y - V.y, l2 = Math.hypot(v2x, v2y);
   if (l1 < 1e-4 || l2 < 1e-4) return null;
@@ -473,7 +483,7 @@ function makeArcAtVertex(P1, V, P2, R, layer, net, width) {
   const turnRad = Math.PI - interior;
   if (turnRad < 0.05) return null;
   const t = R / Math.tan(interior / 2);
-  if (t > l1 * 0.49 || t > l2 * 0.49) return null;
+  if (t > l1 * maxFrac1 || t > l2 * maxFrac2) return null;
   const T1 = { x: r3(V.x + u1x * t), y: r3(V.y + u1y * t) };
   const T2 = { x: r3(V.x + u2x * t), y: r3(V.y + u2y * t) };
   const cross = (-u1x) * u2y - (-u1y) * u2x;
@@ -490,18 +500,26 @@ export function fitConcentric45Arcs(
   points,
   { layer = 16, net = '', widthMil = 3.5, radiusMil = 10.5, maxRadiusMil = 80, isPrimSafeFn = null } = {}
 ) {
-  const pts = bevelSharp90Corners(points, Math.max(10.0, radiusMil));
+  const minGapBetweenArcs = widthMil + 3.8; // guarantees >= 3.8 mil same-net clearance (> 3.50 mil hard gate)
+  const bevelCham = Math.max(
+    16.0,
+    radiusMil * 1.4,
+    (2 * radiusMil * Math.tan(Math.PI / 8) + minGapBetweenArcs) / Math.SQRT2
+  );
+  const pts = bevelSharp90Corners(points, bevelCham);
   const lines = [];
   const arcs = [];
   const prims = [];
   if (pts.length < 2) return { lines, arcs, prims };
 
   let curPt = pts[0];
+  let prevWasArc = false;
   for (let i = 1; i < pts.length - 1; i++) {
     const V = pts[i];
     const nextPt = pts[i + 1];
     const l1 = dist(curPt.x, curPt.y, V.x, V.y);
     const l2 = dist(V.x, V.y, nextPt.x, nextPt.y);
+    const hasNextCorner = i < pts.length - 2;
 
     // Build candidate radii: try requested radiusMil (and optional expansion up to maxRadiusMil if isPrimSafeFn given), then fallback smaller
     const rCandidates = [];
@@ -515,10 +533,16 @@ export function fitConcentric45Arcs(
       }
     }
 
+    const mf1 = prevWasArc ? 0.95 : 0.95;
+    const mf2 = hasNextCorner ? 0.49 : 0.95;
+
     let chosen = null;
     for (const r of rCandidates) {
-      const cand = makeArcAtVertex(curPt, V, nextPt, r, layer, net, widthMil);
+      const cand = makeArcAtVertex(curPt, V, nextPt, r, layer, net, widthMil, mf1, mf2);
       if (!cand) continue;
+      // Preserve >= minGapBetweenArcs straight segment between consecutive arcs so sameNetClr >= 3.8 mil
+      if (prevWasArc && l1 - cand.t > 0.05 && l1 - cand.t < minGapBetweenArcs) continue;
+      if (hasNextCorner && l2 > minGapBetweenArcs + 1.0 && cand.t > (l2 - minGapBetweenArcs) / 2 + 0.05) continue;
       if (isPrimSafeFn && !isPrimSafeFn(cand.arc)) continue;
       chosen = cand;
       break;
@@ -533,11 +557,13 @@ export function fitConcentric45Arcs(
       arcs.push(chosen.arc);
       prims.push(chosen.arc);
       curPt = chosen.T2;
+      prevWasArc = true;
     } else if (l1 > 0.05) {
       const ln = { kind: 'Line', layer, net, width: widthMil, startX: curPt.x, startY: curPt.y, endX: V.x, endY: V.y };
       lines.push(ln);
       prims.push(ln);
       curPt = V;
+      prevWasArc = false;
     }
   }
 
@@ -615,19 +641,65 @@ function fitRailWithConcentricRadii(railPts, centerPts, sideSign, halfPitch, bas
   return { lines, arcs, prims };
 }
 
-function applyMicroPhaseBump(rail, sideSign, deltaMil, maxBumpH = 3.8) {
-  // Insert 1..N small outward 45-deg trapezoidal bumps (h <= maxBumpH so diff pair stays <= 12 mil coupled)
-  // across the longest straight segments to match deltaMil precisely.
+function build45TrapBowRaw(seg, sCenter, h, flat, side, R = 9.5) {
+  const dx = seg.endX - seg.startX, dy = seg.endY - seg.startY;
+  const L = Math.hypot(dx, dy);
+  if (L < 1e-4) return null;
+  const ux = dx / L, uy = dy / L;
+  const nx = -uy * side, ny = ux * side;
+  const t = R * Math.tan(Math.PI / 8);
+  const span = 2 * h + 4 * t + flat;
+  const sStart = r3(sCenter - span / 2);
+  if (sStart < 0.4 || sStart + span > L - 0.4) return null;
+  if (h * Math.SQRT2 < 2 * t - 0.02) return null;
+  if (h * Math.SQRT2 > 2 * t + 0.05 && h * Math.SQRT2 < 2 * t + 7.45) return null;
+  if (flat > 0.05 && flat < 7.45) return null;
+
+  const pt = (s, n) => ({ x: r3(seg.startX + ux * s + nx * n), y: r3(seg.startY + uy * s + ny * n) });
+  const layer = seg.layer, net = seg.net, width = seg.width;
+  const V1 = [sStart + t, 0];
+  const V2 = [sStart + t + h, h];
+  const V3 = [sStart + t + h + 2 * t + flat, h];
+  const V4 = [sStart + t + 2 * h + 2 * t + flat, 0];
+  const A1a = pt(V1[0] - t, 0), A1b = pt(V1[0] + t * Math.SQRT1_2, t * Math.SQRT1_2);
+  const A2a = pt(V2[0] - t * Math.SQRT1_2, V2[1] - t * Math.SQRT1_2), A2b = pt(V2[0] + t, V2[1]);
+  const A3a = pt(V3[0] - t, V3[1]), A3b = pt(V3[0] + t * Math.SQRT1_2, V3[1] - t * Math.SQRT1_2);
+  const A4a = pt(V4[0] - t * Math.SQRT1_2, t * Math.SQRT1_2), A4b = pt(V4[0] + t, 0);
+
+  const res = [];
+  if (sStart > 0.2) res.push({ kind: 'Line', layer, net, width, startX: seg.startX, startY: seg.startY, endX: A1a.x, endY: A1a.y });
+  res.push({ kind: 'Arc', layer, net, width, startX: A1a.x, startY: A1a.y, endX: A1b.x, endY: A1b.y, arcAngle: 45 * side });
+  if (dist(A1b.x, A1b.y, A2a.x, A2a.y) > 0.25) res.push({ kind: 'Line', layer, net, width, startX: A1b.x, startY: A1b.y, endX: A2a.x, endY: A2a.y });
+  res.push({ kind: 'Arc', layer, net, width, startX: A2a.x, startY: A2a.y, endX: A2b.x, endY: A2b.y, arcAngle: -45 * side });
+  if (dist(A2b.x, A2b.y, A3a.x, A3a.y) > 0.25) res.push({ kind: 'Line', layer, net, width, startX: A2b.x, startY: A2b.y, endX: A3a.x, endY: A3a.y });
+  res.push({ kind: 'Arc', layer, net, width, startX: A3a.x, startY: A3a.y, endX: A3b.x, endY: A3b.y, arcAngle: -45 * side });
+  if (dist(A3b.x, A3b.y, A4a.x, A4a.y) > 0.25) res.push({ kind: 'Line', layer, net, width, startX: A3b.x, startY: A3b.y, endX: A4a.x, endY: A4a.y });
+  res.push({ kind: 'Arc', layer, net, width, startX: A4a.x, startY: A4a.y, endX: A4b.x, endY: A4b.y, arcAngle: 45 * side });
+  if (L - (sStart + span) > 0.2) res.push({ kind: 'Line', layer, net, width, startX: A4b.x, startY: A4b.y, endX: seg.endX, endY: seg.endY });
+  return { prims: res, deltaMil: polyArcLengthMil(res) - L };
+}
+
+function applyMicroPhaseBump(rail, sideSign, deltaMil) {
+  // Insert DRC-clean pure-45° trapezoid phase bow(s) (R >= 9.5 mil => 0 SAME_NET_CLR, 0 90°/180° arcs)
+  // across the longest straight segment(s) on the shorter leg to match deltaMil precisely.
   const segIndices = [];
   for (let i = 0; i < rail.prims.length; i++) {
     const p = rail.prims[i];
     if (p.kind === 'Line') {
       const l = dist(p.startX, p.startY, p.endX, p.endY);
-      if (l >= 24) segIndices.push({ idx: i, len: l });
+      if (l >= 32) segIndices.push({ idx: i, len: l });
     }
   }
   segIndices.sort((a, b) => b.len - a.len);
   if (segIndices.length === 0) return rail;
+
+  const K_ARC = 4 * (Math.PI / 4 - Math.SQRT1_2); // ~0.313026 mil added per mil of R for pure tangent-to-tangent bow
+  const K_DIAG = 2 * (Math.SQRT2 - 1); // ~0.828427 mil added per mil of h
+  const R_MIN = 9.5;
+  const T_MIN = R_MIN * Math.tan(Math.PI / 8);
+  const H_TANGENT_MIN = (2 * T_MIN) / Math.SQRT2;
+  const H_DIAG_MIN = (2 * T_MIN + 7.55) / Math.SQRT2;
+  const DELTA_DIAG_MIN = K_ARC * R_MIN + 2 * 7.55 * (1 - Math.SQRT1_2);
 
   let remaining = deltaMil;
   const replacements = new Map();
@@ -635,56 +707,32 @@ function applyMicroPhaseBump(rail, sideSign, deltaMil, maxBumpH = 3.8) {
   for (const { idx, len } of segIndices) {
     if (remaining <= 0.15) break;
     const seg = rail.prims[idx];
-    const ux = (seg.endX - seg.startX) / len, uy = (seg.endY - seg.startY) / len;
-    const nx = -uy * sideSign, ny = ux * sideSign;
-    const pt = (s, n) => ({ x: r3(seg.startX + ux * s + nx * n), y: r3(seg.startY + uy * s + ny * n) });
+    let bow = null;
 
-    const flat = 4.0;
-    const gap = 4.0;
-    const maxToothSpan = 2 * maxBumpH + flat;
-    const maxTeeth = Math.floor((len - 10 + gap) / (maxToothSpan + gap));
-    if (maxTeeth < 1) continue;
-
-    const buildBumps = (teeth, h) => {
-      const toothSpan = 2 * h + flat;
-      const totalSpan = teeth * toothSpan + (teeth - 1) * gap;
-      const s0 = (len - totalSpan) / 2;
-      const pts = [{ x: seg.startX, y: seg.startY }];
-      for (let k = 0; k < teeth; k++) {
-        const bs = s0 + k * (toothSpan + gap);
-        pts.push(pt(bs, 0));
-        pts.push(pt(bs + h, h));
-        pts.push(pt(bs + h + flat, h));
-        pts.push(pt(bs + 2 * h + flat, 0));
-      }
-      pts.push({ x: seg.endX, y: seg.endY });
-      const fitted = fitConcentric45Arcs(pts, { layer: seg.layer, net: seg.net, widthMil: seg.width, radiusMil: 4.5 });
-      return { fitted, added: polyArcLengthMil(fitted.prims) - len };
-    };
-
-    // Find minimum teeth needed at maxBumpH, then binary search h in [0.2, maxBumpH]
-    let chosenTeeth = maxTeeth;
-    for (let t = 1; t <= maxTeeth; t++) {
-      if (buildBumps(t, maxBumpH).added >= remaining - 0.1) {
-        chosenTeeth = t;
-        break;
+    if (remaining >= DELTA_DIAG_MIN - 0.05) {
+      // Exact R=9.5 trapezoid bow with clean >= 7.55 mil 45° diagonal legs (flat=0)
+      const extraOverTangent = remaining - K_ARC * R_MIN;
+      const hTarget = Math.max(H_DIAG_MIN, H_TANGENT_MIN + extraOverTangent / K_DIAG);
+      const maxH = (len - 4 * T_MIN - 1.2) / 2;
+      if (maxH >= H_DIAG_MIN) {
+        bow = build45TrapBowRaw(seg, len / 2, Math.min(hTarget, maxH), 0, sideSign, R_MIN);
       }
     }
-    let lo = 0.2, hi = maxBumpH;
-    let best = buildBumps(chosenTeeth, maxBumpH);
-    if (best.added > remaining) {
-      for (let iter = 0; iter < 16; iter++) {
-        const mid = (lo + hi) / 2;
-        const cand = buildBumps(chosenTeeth, mid);
-        best = cand;
-        if (Math.abs(cand.added - remaining) < 0.05) break;
-        if (cand.added < remaining) lo = mid;
-        else hi = mid;
+
+    if (!bow && remaining >= K_ARC * R_MIN - 0.1) {
+      // Pure tangent-to-tangent 4-arc 45° bow (flat=0): continuously covers [2.97, 7.4+] mil by scaling R >= 9.5
+      const rNeeded = Math.max(R_MIN, remaining / K_ARC);
+      const maxR = (len - 1.2) / (4 * (Math.tan(Math.PI / 8) * (1 + Math.SQRT1_2)));
+      const rUse = Math.min(rNeeded, maxR);
+      if (rUse >= R_MIN) {
+        const hTangent = (2 * rUse * Math.tan(Math.PI / 8)) / Math.SQRT2;
+        bow = build45TrapBowRaw(seg, len / 2, hTangent, 0, sideSign, rUse);
       }
     }
-    if (best.added > 0.05) {
-      replacements.set(idx, best.fitted.prims);
-      remaining -= best.added;
+
+    if (bow && bow.deltaMil > 0.05) {
+      replacements.set(idx, bow.prims);
+      remaining -= bow.deltaMil;
     }
   }
 
@@ -706,7 +754,13 @@ export function expandDiffRibbon(
   { layer = 16, pNet = 'DIFF_P', nNet = 'DIFF_N', widthMil = 3.5, gapMil = 4.5, baseRadiusMil = 10.5, targetSkewMm = 0.02 } = {}
 ) {
   const halfPitch = (widthMil + gapMil) / 2;
-  const center = bevelSharp90Corners(centerPoints, Math.max(12.0, baseRadiusMil + 2 * halfPitch));
+  const outerR = baseRadiusMil + 2 * halfPitch;
+  const minDiffCham = Math.max(
+    16.0,
+    outerR * 1.4,
+    (2 * outerR * Math.tan(Math.PI / 8) + widthMil + 3.8) / Math.SQRT2
+  );
+  const center = bevelSharp90Corners(centerPoints, minDiffCham);
   const pPts = offsetPolyline(center, +halfPitch);
   const nPts = offsetPolyline(center, -halfPitch);
 
@@ -878,11 +932,12 @@ export function buildNestedConcentricUTrombones({
   const nx = -uy * normalSign;
   const ny = ux * normalSign;
 
-  // Normal offset behind rail[0] (off[0] = 0, off[k] increases away from kick side)
-  const offs = segs.map((s, k) => {
-    const meas = (r0.start.x - s.start.x) * nx + (r0.start.y - s.start.y) * ny;
-    return Math.abs(meas) > 0.1 || k === 0 ? meas : k * railPitchMil;
-  });
+  // Anchor offs to the rail furthest in the +n (normalSign) direction so offs[k] >= 0 ALWAYS
+  // regardless of whether railSegments is ordered inner-to-outer or outer-to-inner.
+  const proj = segs.map((s) => s.start.x * nx + s.start.y * ny);
+  const maxProj = Math.max(...proj);
+  const allSameProj = proj.every((p) => Math.abs(p - maxProj) <= 0.1);
+  const offs = segs.map((s, k) => (allSameProj ? k * railPitchMil : r3(maxProj - proj[k])));
   const maxOff = Math.max(...offs);
   const targetExtra = Array.isArray(targetExtrasMil) ? Number(targetExtrasMil[0]) : Number(targetExtrasMil);
   const gap = Math.max(7.8, widthMil * 2.2);
@@ -961,72 +1016,102 @@ export function routePassive2PinStub({
   if (Math.abs(dxOpp) >= Math.abs(dyOpp)) ox = dxOpp >= 0 ? 1 : -1;
   else oy = dyOpp >= 0 ? 1 : -1;
 
+  const p0 = { x: r3(activePad.x), y: r3(activePad.y) };
+  const pVia = { x: r3(via.x), y: r3(via.y) };
   const exitPt = {
     x: r3(activePad.x + ox * minOrthoExitMil),
     y: r3(activePad.y + oy * minOrthoExitMil),
   };
 
-  // Build octilinear path from exitPt to via
+  const net = activePad.net || via.net || '';
+  const filletPolyline = (rawPts) => {
+    const clean = compressPolyline(rawPts);
+    const lines = [], arcs = [], prims = [];
+    let curPt = clean[0];
+    for (let i = 1; i < clean.length - 1; i++) {
+      const V = clean[i], nxt = clean[i + 1];
+      const l1 = dist(curPt.x, curPt.y, V.x, V.y), l2 = dist(V.x, V.y, nxt.x, nxt.y);
+      const u1x = (curPt.x - V.x) / (l1 || 1), u1y = (curPt.y - V.y) / (l1 || 1);
+      const u2x = (nxt.x - V.x) / (l2 || 1), u2y = (nxt.y - V.y) / (l2 || 1);
+      const interior = Math.acos(Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y)));
+      const turnDeg = 180 - (interior * 180) / Math.PI;
+      const baseR = turnDeg > 65 ? r90Mil : r45Mil;
+
+      let chosen = null;
+      const mf1 = i === 1 ? 0.95 : 0.49;
+      const mf2 = i === clean.length - 2 ? 0.95 : 0.49;
+      for (const r of [baseR, 6.5, 4.5, 3.0]) {
+        chosen = makeArcAtVertex(curPt, V, nxt, r, layer, net, widthMil, mf1, mf2);
+        if (chosen) break;
+      }
+      if (chosen) {
+        if (dist(curPt.x, curPt.y, chosen.T1.x, chosen.T1.y) > 0.05) {
+          const ln = { kind: 'Line', layer, net, width: widthMil, startX: curPt.x, startY: curPt.y, endX: chosen.T1.x, endY: chosen.T1.y };
+          lines.push(ln); prims.push(ln);
+        }
+        arcs.push(chosen.arc); prims.push(chosen.arc);
+        curPt = chosen.T2;
+      } else {
+        const ln = { kind: 'Line', layer, net, width: widthMil, startX: curPt.x, startY: curPt.y, endX: V.x, endY: V.y };
+        lines.push(ln); prims.push(ln);
+        curPt = V;
+      }
+    }
+    const last = clean[clean.length - 1];
+    if (dist(curPt.x, curPt.y, last.x, last.y) > 0.05) {
+      const ln = { kind: 'Line', layer, net, width: widthMil, startX: curPt.x, startY: curPt.y, endX: last.x, endY: last.y };
+      lines.push(ln); prims.push(ln);
+    }
+    return { prims, lines, arcs, exitPoint: exitPt };
+  };
+
+  // Build candidate outward-orthogonal paths (all strictly exit activePad along (ox, oy) >= minOrthoExitMil)
+  const candidates = [];
+  const projOut = (via.x - activePad.x) * ox + (via.y - activePad.y) * oy;
   const vx = via.x - exitPt.x;
   const vy = via.y - exitPt.y;
-  const pts = [{ x: r3(activePad.x), y: r3(activePad.y) }, exitPt];
 
-  if (Math.hypot(vx, vy) > 0.1) {
+  if (Math.hypot(vx, vy) <= 0.1) {
+    candidates.push([p0, pVia]);
+  } else {
+    // Candidate 1: Single-corner orthogonal L-bend when via is at least minOrthoExitMil outward
+    if (projOut >= minOrthoExitMil - 0.05) {
+      const cornerL = { x: r3(activePad.x + ox * projOut), y: r3(activePad.y + oy * projOut) };
+      candidates.push([p0, cornerL, pVia]);
+    }
+    // Candidate 2 & 3: 45-deg doglegs from exitPt to via (ordered farthest from oppositePad first)
     const avx = Math.abs(vx), avy = Math.abs(vy);
     if (avx < 0.1 || avy < 0.1 || Math.abs(avx - avy) < 0.1) {
-      pts.push({ x: r3(via.x), y: r3(via.y) });
+      candidates.push([p0, exitPt, pVia]);
     } else {
       const diag = Math.min(avx, avy);
       const sx = vx >= 0 ? 1 : -1, sy = vy >= 0 ? 1 : -1;
-      // Prefer extending along the outward axis first, then 45-deg diagonal into via
-      const cand1 = { x: r3(via.x - sx * diag), y: r3(via.y - sy * diag) };
-      const cand2 = { x: r3(exitPt.x + sx * diag), y: r3(exitPt.y + sy * diag) };
-      const d1 = dist(cand1.x, cand1.y, oppositePad.x, oppositePad.y);
-      const d2 = dist(cand2.x, cand2.y, oppositePad.x, oppositePad.y);
-      pts.push(d1 >= d2 ? cand1 : cand2);
-      pts.push({ x: r3(via.x), y: r3(via.y) });
-    }
-  }
-
-  // Fillet corners: use r45Mil for 45-deg bends, r90Mil for 90-deg stub bends
-  const clean = compressPolyline(pts);
-  const lines = [], arcs = [], prims = [];
-  const net = activePad.net || via.net || '';
-  let curPt = clean[0];
-
-  for (let i = 1; i < clean.length - 1; i++) {
-    const V = clean[i], nxt = clean[i + 1];
-    const l1 = dist(curPt.x, curPt.y, V.x, V.y), l2 = dist(V.x, V.y, nxt.x, nxt.y);
-    const u1x = (curPt.x - V.x) / (l1 || 1), u1y = (curPt.y - V.y) / (l1 || 1);
-    const u2x = (nxt.x - V.x) / (l2 || 1), u2y = (nxt.y - V.y) / (l2 || 1);
-    const interior = Math.acos(Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y)));
-    const turnDeg = 180 - (interior * 180) / Math.PI;
-    const baseR = turnDeg > 65 ? r90Mil : r45Mil;
-
-    let chosen = null;
-    for (const r of [baseR, 6.5, 4.5, 3.0]) {
-      chosen = makeArcAtVertex(curPt, V, nxt, r, layer, net, widthMil);
-      if (chosen) break;
-    }
-    if (chosen) {
-      if (dist(curPt.x, curPt.y, chosen.T1.x, chosen.T1.y) > 0.05) {
-        const ln = { kind: 'Line', layer, net, width: widthMil, startX: curPt.x, startY: curPt.y, endX: chosen.T1.x, endY: chosen.T1.y };
-        lines.push(ln); prims.push(ln);
+      const c1 = { x: r3(via.x - sx * diag), y: r3(via.y - sy * diag) };
+      const c2 = { x: r3(exitPt.x + sx * diag), y: r3(exitPt.y + sy * diag) };
+      if (dist(c1.x, c1.y, oppositePad.x, oppositePad.y) >= dist(c2.x, c2.y, oppositePad.x, oppositePad.y)) {
+        candidates.push([p0, exitPt, c1, pVia], [p0, exitPt, c2, pVia]);
+      } else {
+        candidates.push([p0, exitPt, c2, pVia], [p0, exitPt, c1, pVia]);
       }
-      arcs.push(chosen.arc); prims.push(chosen.arc);
-      curPt = chosen.T2;
-    } else {
-      const ln = { kind: 'Line', layer, net, width: widthMil, startX: curPt.x, startY: curPt.y, endX: V.x, endY: V.y };
-      lines.push(ln); prims.push(ln);
-      curPt = V;
+      // Candidate 4: Pure orthogonal step from exitPt (perp then parallel)
+      const cOrtho = ox !== 0 ? { x: exitPt.x, y: pVia.y } : { x: pVia.x, y: exitPt.y };
+      candidates.push([p0, exitPt, cOrtho, pVia]);
     }
   }
 
-  const last = clean[clean.length - 1];
-  if (dist(curPt.x, curPt.y, last.x, last.y) > 0.05) {
-    const ln = { kind: 'Line', layer, net, width: widthMil, startX: curPt.x, startY: curPt.y, endX: last.x, endY: last.y };
-    lines.push(ln); prims.push(ln);
+  let best = null;
+  let bestScore = Infinity;
+  for (const pts of candidates) {
+    const built = filletPolyline(pts);
+    const clr = checkClearance(built.prims, [], [oppositePad], { minClrMil: 4.15, sameNetClrMil: 3.60 });
+    if (clr.ok) return built;
+    const score = clr.violations.length * 100 + polyArcLengthMil(built.prims);
+    if (score < bestScore) {
+      bestScore = score;
+      best = built;
+    }
   }
-
-  return { prims, lines, arcs, exitPoint: exitPt };
+  return best || filletPolyline([p0, exitPt, pVia]);
 }
+
+export const routeL2PassiveOrthogonalStub = routePassive2PinStub;
