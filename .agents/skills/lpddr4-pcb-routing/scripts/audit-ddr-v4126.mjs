@@ -1,40 +1,32 @@
 #!/usr/bin/env node
 /**
- * Isolated DDR-Only Test Board (Board_DDR_Test) Read-Only Offline Auditor.
+ * High-Speed BGA / DDR PCB Read-Only Offline Auditor (`pcb` & Phase-0 `capacity`).
  *
  * Modes:
- *   1. Schematic DSL audit:
- *      node audit-ddr-only.mjs sch <specs.json | build-ddr-only-sch.mjs>
- *      Checks:
- *        - SchCompiler.estimateCapacity(spec) => 0 capacity violations
- *        - 0 single-pin nets across sheets
- *        - 0 pin-net conflicts & 0 illegal duplicate BOM designators
- *        - 0201 decoupling cap orientation check (rotation === 0 on horizontal rails)
- *        - Pure DDR-only scope check (no stray PMIC/eMMC/USB/UART nets)
+ *   1. Phase-0 geometric layer-capacity pre-computation:
+ *      node audit-ddr-v4126.mjs capacity <baseline.json> [--soc U1] [--dram U19]
  *
- *   2. 8-Layer DDR-Only PCB patch audit:
- *      node audit-ddr-only.mjs pcb [--baseline <snap.json>] [--min-clr <mil>] [--json-out <out.json>] <patch.json>
+ *   2. 8-Layer DDR PCB patch audit:
+ *      node audit-ddr-v4126.mjs pcb [--baseline <snap.json>] [--timing-mode eff] [--json-out <out.json>] <patch.json>
  *      Checks:
  *        - Anti-Spaghetti Gate (untuned bends <= 10, hard FAIL > 12)
  *        - Octilinear >= 94% overall, AND L2 (Bottom) nonOcti === 0
- *        - Quantized 45/90/180 deg arcs >= 98%, boxy 90-deg arcs report, 0 sharp corners
- *        - 0 cross-net crossings, 0 same-net pretzel loops ("0 麻花结", >= 3.5 mil)
- *        - Real pad-radius TT/TV/TP/VV/VP clearance against baseline snapshot
- *        - Independent LPDDR4 timing domains (diff pair <= 0.10mm, intra-Byte <= 0.50-0.80mm, intra-CA <= 1.50mm, RESETN untuned)
- *        - L2 0201 decoupling matrix check (0 device-to-device overlap, 0 via collision, vertical alignment)
+ *        - Quantized 45/90/180 deg arcs >= 98%, 0 90-deg trunk arcs, 0 fake-45 box corners, 0 sharp corners
+ *        - 0 cross-net crossings, 0 same-net pretzel loops (>= 3.5 mil)
+ *        - Real pad-radius TT/TV/TP/VV/VP/H2H clearance against baseline snapshot
+ *        - Independent LPDDR4 / DDR4 timing domains (default `--timing-mode eff`)
+ *        - L2 0201 decoupling matrix & L20 continuous reference check
  */
 
 import fs from 'fs';
 import path from 'path';
-import { pathToFileURL } from 'url';
 
 const mode = process.argv[2];
 const rest = process.argv.slice(3);
 
-if (!mode || !['sch', 'pcb', 'capacity'].includes(mode)) {
+if (!mode || !['pcb', 'capacity'].includes(mode)) {
   console.error('Usage:');
-  console.error('  node audit-ddr-v4126.mjs sch <specs.json | module.mjs>');
-  console.error('  node audit-ddr-v4126.mjs pcb [--baseline <snap.json>] [--soc U1] [--dram U19] [--ca-side west|east|north|south] [--protocol lpddr4|ddr4] [--d2d-clr 6.0] [--min-clr <mil>] [--json-out <out.json>] <patch.json>');
+  console.error('  node audit-ddr-v4126.mjs pcb [--baseline <snap.json>] [--soc U1] [--dram U19] [--ca-side west|east|north|south] [--protocol lpddr4|ddr4] [--timing-mode eff|raw|auto] [--d2d-clr 6.0] [--min-clr <mil>] [--json-out <out.json>] <patch.json>');
   console.error('  node audit-ddr-v4126.mjs capacity <baseline.json> [--soc U1] [--dram U19] [--ca-side west|east|north|south] [--protocol lpddr4|ddr4] [--track-w 3.5] [--min-clr 4.02] [--json-out <out.json>]');
   process.exit(1);
 }
@@ -65,6 +57,28 @@ function detectDramBallBanks(dramPads, margin = 15) {
   const gx = findLargestGap(dramPads.map((p) => p.x));
   const gy = findLargestGap(dramPads.map((p) => p.y));
   const raw = bboxOf(dramPads, 0);
+  if (gx.gap >= 60 && gy.gap >= 60) {
+    const midX = (gx.lo + gx.hi) / 2;
+    const midY = (gy.lo + gy.hi) / 2;
+    const banks = [
+      bboxOf(dramPads.filter((p) => p.x < midX && p.y < midY), margin),
+      bboxOf(dramPads.filter((p) => p.x >= midX && p.y < midY), margin),
+      bboxOf(dramPads.filter((p) => p.x < midX && p.y >= midY), margin),
+      bboxOf(dramPads.filter((p) => p.x >= midX && p.y >= midY), margin),
+    ].filter(Boolean);
+    const vTrench = { minX: +(gx.lo + margin).toFixed(1), maxX: +(gx.hi - margin).toFixed(1), minY: raw.minY, maxY: raw.maxY };
+    const hTrench = { minX: raw.minX, maxX: raw.maxX, minY: +(gy.lo + margin).toFixed(1), maxY: +(gy.hi - margin).toFixed(1) };
+    const primaryVert = gx.gap >= gy.gap;
+    return {
+      banks,
+      trenchBox: primaryVert ? vTrench : hTrench,
+      crossTrenchBox: primaryVert ? hTrench : vTrench,
+      trenchBoxes: [vTrench, hTrench],
+      orientation: primaryVert ? 'vertical+horizontal' : 'horizontal+vertical',
+      trenchWidthMil: +Math.max(0, (primaryVert ? gx.gap : gy.gap) - 2 * margin).toFixed(1),
+      crossTrenchWidthMil: +Math.max(0, (primaryVert ? gy.gap : gx.gap) - 2 * margin).toFixed(1),
+    };
+  }
   if (gx.gap >= 60 && gx.gap >= gy.gap) {
     const mid = (gx.lo + gx.hi) / 2;
     const left = dramPads.filter((p) => p.x < mid);
@@ -85,192 +99,6 @@ function detectDramBallBanks(dramPads, margin = 15) {
 }
 
 // ============================================================================
-// MODE 1: SCHEMATIC DSL AUDIT
-// ============================================================================
-async function runSchAudit(args) {
-  const targetPath = args[0];
-  if (!targetPath || !fs.existsSync(targetPath)) {
-    console.error('Missing or nonexistent schematic spec path:', targetPath);
-    process.exit(1);
-  }
-
-  const repoRoot = process.cwd();
-  const compilerUrl = pathToFileURL(path.resolve(repoRoot, 'src/compiler/sch-compiler.js')).href;
-  const { SchCompiler } = await import(compilerUrl);
-
-  let sheets = [];
-  if (targetPath.endsWith('.json')) {
-    const raw = JSON.parse(fs.readFileSync(targetPath, 'utf8'));
-    sheets = Array.isArray(raw) ? raw : (raw.sheets || raw.pages || [raw]);
-  } else {
-    const mod = await import(pathToFileURL(path.resolve(targetPath)).href);
-    if (typeof mod.getDdrOnlySpecs === 'function') sheets = mod.getDdrOnlySpecs();
-    else if (typeof mod.getSpecs === 'function') sheets = mod.getSpecs();
-    else if (Array.isArray(mod.specs)) sheets = mod.specs;
-    else if (Array.isArray(mod.default)) sheets = mod.default;
-    else {
-      // Fallback: collect all getPage*Spec functions
-      for (const [k, v] of Object.entries(mod)) {
-        if (/^get.*Spec$/i.test(k) && typeof v === 'function') {
-          sheets.push(v());
-        }
-      }
-    }
-  }
-
-  if (sheets.length === 0) {
-    console.error('No schematic sheet specs found in', targetPath);
-    process.exit(1);
-  }
-
-  const capacityReport = [];
-  let totalCapacityViolations = 0;
-  const netLocations = new Map();
-  const compPinNets = new Map();
-  const bomDesignators = new Map();
-  const duplicateDesignators = [];
-  const capOrientationIssues = [];
-  const strayNonDdrNets = [];
-
-  function recordNet(net, pageName, comp, pin, kind) {
-    if (!net) return;
-    if (!netLocations.has(net)) netLocations.set(net, []);
-    netLocations.get(net).push({ page: pageName, comp, pin, kind });
-    if (comp && pin) {
-      const ck = `${comp}.${pin}`;
-      if (!compPinNets.has(ck)) compPinNets.set(ck, new Set());
-      compPinNets.get(ck).add(net);
-    }
-  }
-
-  function registerComp(c, pageName, context) {
-    if (!c) return;
-    const des = String(c.designator || c.id || '');
-    if (des && c.addIntoBom !== false && !/^U1(_PART\d+)?$/i.test(des)) {
-      if (bomDesignators.has(des)) {
-        duplicateDesignators.push({ designator: des, pages: [bomDesignators.get(des), pageName] });
-      } else {
-        bomDesignators.set(des, pageName);
-      }
-    }
-    // Check 0201 capacitor rotation on horizontal cap-bank rails
-    const is0201Cap =
-      /^C/i.test(des) &&
-      (/0201|CL03A104|GRM033C80|C307383|C385023/i.test(JSON.stringify(c)));
-    if (is0201Cap && Number(c.rotation || 0) !== 0 && context === 'branch') {
-      capOrientationIssues.push({
-        page: pageName,
-        designator: des,
-        rotation: c.rotation,
-        note: 'LCSC 0201 cap symbol is already vertical at rotation:0; rotation!=0 on horizontal rail risks COLINEAR-WIRE-OVERLAP',
-      });
-    }
-  }
-
-  for (const rawSheet of sheets) {
-    const spec = rawSheet.spec || rawSheet;
-    const pageName = spec.pageName || rawSheet.name || 'unnamed';
-    const cap = SchCompiler.estimateCapacity(spec);
-    totalCapacityViolations += cap.violations.length;
-    capacityReport.push({
-      pageName,
-      pageSize: cap.pageSize,
-      bomCount: cap.bomCount,
-      moduleCount: cap.moduleCount,
-      portCount: cap.portCount,
-      flagCount: cap.flagCount,
-      areaRatio: cap.areaRatio,
-      ok: cap.ok,
-      violations: cap.violations,
-      warnings: cap.warnings,
-    });
-
-    for (const mod of spec.modules || []) {
-      for (const c of mod.primaryComponents || []) registerComp(c, pageName, 'primary');
-      for (const np of mod.netPorts || []) {
-        recordNet(np.net, pageName, np.comp, String(np.pin), `NetPort(${np.portType || np.type || ''})`);
-      }
-      for (const gnd of [...(mod.grounds || []), ...(mod.groundPins || [])]) {
-        recordNet('GND', pageName, gnd.comp, String(gnd.pin), 'Ground');
-      }
-      for (const pg of mod.pinGroups || []) {
-        const net = pg.flag?.net || pg.port?.net || pg.net;
-        for (const p of pg.pins || []) {
-          recordNet(net, pageName, pg.comp, String(p), 'PinGroup');
-        }
-      }
-      for (const rail of mod.rails || []) {
-        const endNet = rail.flag?.net || rail.port?.net || rail.net;
-        for (const b of [...(rail.branchesBefore || []), ...(rail.branches || [])]) {
-          if (b.component) {
-            registerComp(b.component, pageName, 'branch');
-            recordNet(endNet || rail.name, pageName, b.component.designator || b.component.id, '1', 'Branch');
-            if (b.toGround !== false) {
-              recordNet('GND', pageName, b.component.designator || b.component.id, '2', 'BranchGND');
-            }
-          }
-        }
-        if (!rail.series || rail.series.length === 0) {
-          if (rail.from) recordNet(endNet, pageName, rail.from.comp, String(rail.from.pin), `Rail(${rail.name})`);
-        } else {
-          for (const s of rail.series) {
-            if (s.component) registerComp(s.component, pageName, 'series');
-            if (s.tapBefore?.port) recordNet(s.tapBefore.port.net, pageName, s.component?.id, 'in', 'TapBeforePort');
-            if (s.tapBefore?.flag) recordNet(s.tapBefore.flag.net, pageName, s.component?.id, 'in', 'TapBeforeFlag');
-            if (s.tapAfter?.port) recordNet(s.tapAfter.port.net, pageName, s.component?.id, 'out', 'TapAfterPort');
-            if (s.tapAfter?.flag) recordNet(s.tapAfter.flag.net, pageName, s.component?.id, 'out', 'TapAfterFlag');
-          }
-          if (endNet) {
-            const last = rail.series[rail.series.length - 1];
-            recordNet(endNet, pageName, last.component?.id, 'out', `RailSeriesEnd(${rail.name})`);
-          }
-        }
-      }
-    }
-  }
-
-  const singlePinNets = [];
-  for (const [net, locs] of netLocations.entries()) {
-    if (locs.length < 2) {
-      singlePinNets.push({ net, locs });
-    }
-    if (!/^(DDR_|LPDDR4_|VCC_DDR|VCC1V8_DDR|GND$|VDD|SERIES_IN_)/i.test(net)) {
-      strayNonDdrNets.push(net);
-    }
-  }
-
-  const pinConflicts = [];
-  for (const [ck, nets] of compPinNets.entries()) {
-    if (nets.size > 1) {
-      pinConflicts.push({ pin: ck, nets: [...nets] });
-    }
-  }
-
-  const hardFailures = [];
-  if (totalCapacityViolations > 0) hardFailures.push(`capacityViolations=${totalCapacityViolations}`);
-  if (singlePinNets.length > 0) hardFailures.push(`singlePinNets=${singlePinNets.length}`);
-  if (pinConflicts.length > 0) hardFailures.push(`pinConflicts=${pinConflicts.length}`);
-  if (duplicateDesignators.length > 0) hardFailures.push(`duplicateDesignators=${duplicateDesignators.length}`);
-  if (capOrientationIssues.length > 0) hardFailures.push(`capOrientationIssues=${capOrientationIssues.length}`);
-
-  const report = {
-    mode: 'sch',
-    verdict: hardFailures.length === 0 ? 'PASS' : 'FAIL',
-    hardFailures,
-    sheets: capacityReport,
-    totalNets: netLocations.size,
-    singlePinNets,
-    pinConflicts,
-    duplicateDesignators,
-    capOrientationIssues,
-    strayNonDdrNets,
-  };
-
-  console.log(JSON.stringify(report, null, 2));
-  if (hardFailures.length > 0) process.exit(2);
-}
-
-// ============================================================================
 // MODE 2: 8-LAYER DDR-ONLY PCB PATCH AUDIT
 // ============================================================================
 async function runPcbAudit(args) {
@@ -278,6 +106,7 @@ async function runPcbAudit(args) {
   let baselinePath = null;
   let jsonOutPath = null;
   let cliMinClr = null;
+  let cliMinWidth = null;
   let cliSameNetClr = 3.5;
   let socDes = 'U1';
   let dramDes = 'U19';
@@ -298,6 +127,8 @@ async function runPcbAudit(args) {
     else if (a.startsWith('--json-out=')) jsonOutPath = a.slice('--json-out='.length);
     else if (a === '--min-clr') cliMinClr = Number(args[++i]);
     else if (a.startsWith('--min-clr=')) cliMinClr = Number(a.slice('--min-clr='.length));
+    else if (a === '--min-width') cliMinWidth = Number(args[++i]);
+    else if (a.startsWith('--min-width=')) cliMinWidth = Number(a.slice('--min-width='.length));
     else if (a === '--same-net-clr') cliSameNetClr = Number(args[++i]);
     else if (a.startsWith('--same-net-clr=')) cliSameNetClr = Number(a.slice('--same-net-clr='.length));
     else if (a === '--soc') socDes = String(args[++i] || 'U1');
@@ -336,6 +167,7 @@ async function runPcbAudit(args) {
     : null;
 
   const MIN_CLR = cliMinClr ?? (baseline?.drcRules?.minClearanceMil) ?? 4.02;
+  const MIN_WIDTH = cliMinWidth ?? (baseline?.drcRules?.minTrackWidthMil) ?? 3.5;
   const SAME_NET_CLR = cliSameNetClr;
 
   function dist(x1, y1, x2, y2) { return Math.hypot(x2 - x1, y2 - y1); }
@@ -959,6 +791,8 @@ async function runPcbAudit(args) {
     sewingMachineVias: [],
     unreferencedBridgeVias: [],
     boxy90Corners: [],
+    fake45BoxCorners: [],
+    flatPaperclips: [],
     bgaFieldMeanders: [],
     ceilingOverflows: [],
     diffCoupling: [],
@@ -1337,20 +1171,33 @@ async function runPcbAudit(args) {
     const [net, layerStr] = k.split('@@');
     const layer = Number(layerStr);
     if (isPowerNet(net)) continue;
-    for (const p of list) {
-      if (p.kind !== 'arc') continue;
-      const absDeg = Math.abs(p.arcAngle);
-      if (absDeg < 150 || absDeg > 210) continue;
+    const arcs180List = list.filter((q) => q.kind === 'arc' && Math.abs(q.arcAngle) >= 150 && Math.abs(q.arcAngle) <= 210);
+    const leg180RefCount = new Map();
+    for (const a180 of arcs180List) {
+      for (const q of list) {
+        if (q.kind !== 'line') continue;
+        if (
+          dist(q.x1, q.y1, a180.x1, a180.y1) < 0.8 || dist(q.x2, q.y2, a180.x1, a180.y1) < 0.8 ||
+          dist(q.x1, q.y1, a180.x2, a180.y2) < 0.8 || dist(q.x2, q.y2, a180.x2, a180.y2) < 0.8
+        ) {
+          leg180RefCount.set(q.id, (leg180RefCount.get(q.id) || 0) + 1);
+        }
+      }
+    }
+    for (const p of arcs180List) {
       // Find flanking straight line segments attached to start (x1,y1) and end (x2,y2)
       const leg1 = list.find((q) => q.kind === 'line' && (dist(q.x1, q.y1, p.x1, p.y1) < 0.8 || dist(q.x2, q.y2, p.x1, p.y1) < 0.8));
       const leg2 = list.find((q) => q.kind === 'line' && q.id !== leg1?.id && (dist(q.x1, q.y1, p.x2, p.y2) < 0.8 || dist(q.x2, q.y2, p.x2, p.y2) < 0.8));
       if (!leg1 || !leg2) continue;
-      // Check if leg1 & leg2 are approximately parallel (trombone U-fork)
+      // Check if leg1 & leg2 are approximately parallel (trombone U-fork or continuous S-wave)
       const u1x = (leg1.x2 - leg1.x1) / (leg1.len || 1), u1y = (leg1.y2 - leg1.y1) / (leg1.len || 1);
       const u2x = (leg2.x2 - leg2.x1) / (leg2.len || 1), u2y = (leg2.y2 - leg2.y1) / (leg2.len || 1);
       if (Math.abs(u1x * u2x + u1y * u2y) > 0.9) {
         const legLen = Math.min(leg1.len, leg2.len);
-        tromboneDetourByNet.set(net, (tromboneDetourByNet.get(net) || 0) + 2 * legLen);
+        const w1 = leg1.len / Math.max(1, leg180RefCount.get(leg1.id) || 1);
+        const w2 = leg2.len / Math.max(1, leg180RefCount.get(leg2.id) || 1);
+        const arcAdded = Number.isFinite(p.r) ? Math.max(0, (Math.PI - 2) * p.r) : 0;
+        tromboneDetourByNet.set(net, (tromboneDetourByNet.get(net) || 0) + w1 + w2 + arcAdded);
         if (legLen > 60.0) {
           antiCheat.wideTrombones.push({
             net,
@@ -1369,7 +1216,49 @@ async function runPcbAudit(args) {
     antiCheat.failures.push(`WIDE_TROMBONE_FAIL=${antiCheat.wideTrombones.length} (worst=${worst.net}@L${worst.layer}:${worst.legLenMil}mil>60mil)`);
   }
 
-  // Gate 3c: Base trunk detour ratio <= 1.65 across ALL signal nets (subtracting verified parallel-leg U-trombone detour)
+  // Gate 3c: Base trunk detour ratio <= 1.65 across signal nets (subtracting verified U-trombone detour,
+  // while permitting shorter pins inside a tuned Byte/CA domain to macro-divert smoothly up to their domain's 1.65-legal anchor)
+  const detourDomainOf = (n) => {
+    const up = String(n || '').toUpperCase();
+    const mDq = up.match(/^(?:LP)?DDR4?_DQ(\d+)$/);
+    if (mDq) return `Byte${Math.floor(Number(mDq[1]) / 8)}`;
+    const mDm = up.match(/^(?:LP)?DDR4?_DMI?(\d+)$/);
+    if (mDm) return `Byte${Number(mDm[1])}`;
+    const mDqs = up.match(/^(?:LP)?DDR4?_DQS(\d+)_?[PTNC]$/);
+    if (mDqs) return `Byte${Number(mDqs[1])}`;
+    if (/RESET/i.test(up)) return null;
+    if (protocol === 'ddr4') {
+      return /^DDR4?_(?:A\d+|BG\d+|BA\d+|ACT_?N|CKE\d*|CS\d*_?N?|ODT\d*|RAS_?N|CAS_?N|WE_?N|PAR|CK0?_?[PTNC]|CLK[PN])$/i.test(up) ? 'CA' : null;
+    }
+    const caASet = new Set(['DDR_A6','DDR_A12','DDR_A11','DDR_A13','DDR_A2','DDR_A9','DDR_A8','DDR_A0','DDR_BA0','DDR_BG0','DDR_A7','DDR_A4','DDR_A10']);
+    const caBSet = new Set(['DDR_A15','DDR_CKE','DDR_CS0N','DDR_ACTN','DDR_ODT0','DDR_A3','DDR_A1','DDR_BA1','DDR_A16','DDR_A14','DDR_A5','DDR_CLKP','DDR_CLKN']);
+    if (caASet.has(up) || /^(?:LP)?DDR4?_(?:CA[0-5]|CS\d*|CKE\d*|ODT\d*|CK_?[PTNC])_?A$/i.test(up)) return 'CA_A';
+    if (caBSet.has(up) || /^(?:LP)?DDR4?_(?:CA[0-5]|CS\d*|CKE\d*|ODT\d*|CK_?[PTNC])_?B$/i.test(up)) return 'CA_B';
+    return null;
+  };
+  const netViaDelayMil = (n) => {
+    let vc = 0;
+    for (const v of allVias) if (v.net === n) vc++;
+    return Math.min(vc, 4) * (1.2 / MIL_TO_MM);
+  };
+  const estBaseEffMilOf = (n, baseMil) => {
+    const l1Frac = (netLenMil.get(n) || 0) > 0 ? ((netL1LenMil.get(n) || 0) / (netLenMil.get(n) || 1)) : 0;
+    const factor = 1.0 - 0.15 * l1Frac;
+    return baseMil * factor + netViaDelayMil(n);
+  };
+  const domLegalEffAnchor = new Map();
+  for (const [net] of netLenMil.entries()) {
+    if (isPowerNet(net)) continue;
+    const dom = detourDomainOf(net);
+    if (!dom) continue;
+    const p1 = pads.find((p) => p.component === socDes && p.net === net);
+    const p19 = pads.find((p) => p.component === dramDes && p.net === net);
+    if (!p1 || !p19) continue;
+    const manh = Math.abs(p1.x - p19.x) + Math.abs(p1.y - p19.y);
+    const capMm = /^Byte/.test(dom) ? 28.0 : 31.0;
+    const legalEff = Math.min(capMm / MIL_TO_MM, estBaseEffMilOf(net, 1.65 * manh));
+    if (legalEff > (domLegalEffAnchor.get(dom) || 0)) domLegalEffAnchor.set(dom, legalEff);
+  }
   for (const [net, totalMil] of netLenMil.entries()) {
     if (isPowerNet(net)) continue;
     const p1 = pads.find((p) => p.component === socDes && p.net === net);
@@ -1380,7 +1269,10 @@ async function runPcbAudit(args) {
     const trombMil = tromboneDetourByNet.get(net) || 0;
     const estBaseTrunkMil = Math.max(0, totalMil - trombMil);
     const ratio = +(estBaseTrunkMil / manh).toFixed(2);
-    if (ratio > 1.65) {
+    const dom = detourDomainOf(net);
+    const domAnchor = dom ? (domLegalEffAnchor.get(dom) || 0) : 0;
+    const baseEffMil = estBaseEffMilOf(net, estBaseTrunkMil);
+    if (ratio > 1.65 && (!dom || baseEffMil > domAnchor + 31.5)) {
       antiCheat.detourFails.push({
         net,
         actualMil: +totalMil.toFixed(1),
@@ -1431,23 +1323,27 @@ async function runPcbAudit(args) {
       const wing180 = (isWest || isEast || isNorth || isSouth)
         ? all180
         : all180.filter((p) => isArcInEastShadow(p) || isArcOn4Sides(p));
+      // Count wave cycles/peaks (in a smooth continuous ±180° S-wave, peaks have one sweep sign and smooth valleys have the opposite)
+      const posPeaks = wing180.filter((p) => p.arcAngle > 0).length;
+      const negPeaks = wing180.filter((p) => p.arcAngle < 0).length;
+      const wavePeakCount = Math.max(posPeaks, negPeaks);
       const isRef = isRefDiffNet(net);
       const failLimit = isRef ? 4 : 6;
       const warnMin = isRef ? 2 : 4;
       const side = isWest ? 'WEST' : (isEast ? 'EAST' : (hasEastShadow ? 'EAST_SHADOW' : (isNorth ? 'NORTH' : 'SOUTH')));
-      if (wing180.length > failLimit) {
+      if (wavePeakCount > failLimit) {
         antiCheat.outerEdgeBumps.push({
           net,
           layer,
           isRefDiff: isRef,
-          tinyBumpCount: wing180.length,
+          tinyBumpCount: wavePeakCount,
           limit: failLimit,
           side,
           x: +(isWest ? netMinX : (isEast || hasEastShadow ? netMaxX : (netMinX + netMaxX) / 2)).toFixed(1),
           y: +(isSouth ? netMinY : (isNorth ? netMaxY : (netMinY + netMaxY) / 2)).toFixed(1),
         });
-      } else if (wing180.length >= warnMin) {
-        antiCheat.warnings.push(`OUTER_WING_SERPENTINE_WARN: ${net}@L${layer} (${side}${isRef ? ',ref' : ''}) has ${wing180.length} outer-wing 180-deg arcs (R<=25mil)`);
+      } else if (wavePeakCount >= warnMin) {
+        antiCheat.warnings.push(`OUTER_WING_SERPENTINE_WARN: ${net}@L${layer} (${side}${isRef ? ',ref' : ''}) has ${wavePeakCount} outer-wing 180-deg wave peaks (R<=25mil)`);
       }
     }
   }
@@ -1690,6 +1586,107 @@ async function runPcbAudit(args) {
     antiCheat.failures.push(`TRUNK_90_ARC_FAIL=${antiCheat.boxy90Corners.length} (${Object.entries(byLyr).map(([k, v]) => `${k}:${v}`).join(',')})`);
   }
 
+  // Gate 3g-2: FAKE_45_BOX_CORNER_FAIL & FLAT_PAPERCLIP_LOOP_FAIL (Visual Curve-Flow Aesthetics Gates)
+  const socPadField = socRawBox ? { minX: socRawBox.minX - 8, maxX: socRawBox.maxX + 8, minY: socRawBox.minY - 8, maxY: socRawBox.maxY + 8 } : null;
+  const dramPadField = dramRawBox ? { minX: dramRawBox.minX - 8, maxX: dramRawBox.maxX + 8, minY: dramRawBox.minY - 8, maxY: dramRawBox.maxY + 8 } : null;
+  const inAnyPadField = (x, y) => (socPadField && inBox(x, y, socPadField)) || (dramPadField && inBox(x, y, dramPadField));
+  const isOrthoLine = (l) => l.kind === 'line' && (Math.abs(l.x2 - l.x1) < 1.0 || Math.abs(l.y2 - l.y1) < 1.0);
+  const endpointsTouch = (a, b, tol = 0.8) =>
+    dist(a.x1, a.y1, b.x1, b.y1) < tol || dist(a.x1, a.y1, b.x2, b.y2) < tol ||
+    dist(a.x2, a.y2, b.x1, b.y1) < tol || dist(a.x2, a.y2, b.x2, b.y2) < tol;
+
+  for (const [k, list] of byNetLayer.entries()) {
+    const [net, layerStr] = k.split('@@');
+    const layer = Number(layerStr);
+    if (isPowerNet(net) || isCalibNet(net) || !SIG_LAYERS.has(layer)) continue;
+
+    const arcs45Small = list.filter((p) => p.kind === 'arc' && Math.abs(Math.abs(p.arcAngle) - 45) <= 10 && p.r < 18.0);
+    const longOrtho = list.filter((p) => isOrthoLine(p) && p.len >= 45.0);
+    for (let i = 0; i < arcs45Small.length; i++) {
+      const a1 = arcs45Small[i];
+      const cx = (a1.x1 + a1.x2) / 2, cy = (a1.y1 + a1.y2) / 2;
+      if (inAnyPadField(cx, cy)) continue;
+      for (let j = i + 1; j < arcs45Small.length; j++) {
+        const a2 = arcs45Small[j];
+        if (a1.arcAngle * a2.arcAngle <= 0) continue;
+        let diagGap = Infinity;
+        if (endpointsTouch(a1, a2, 0.9)) {
+          diagGap = 0;
+        } else {
+          const midLine = list.find((l) => l.kind === 'line' && l.len < 12.0 && endpointsTouch(l, a1, 0.9) && endpointsTouch(l, a2, 0.9));
+          if (midLine) diagGap = midLine.len;
+        }
+        if (diagGap >= 12.0) continue;
+        const lA = longOrtho.find((l) => endpointsTouch(l, a1, 0.9));
+        const lB = longOrtho.find((l) => l.id !== lA?.id && endpointsTouch(l, a2, 0.9));
+        if (!lA || !lB) continue;
+        const lAHoriz = Math.abs(lA.y2 - lA.y1) < 1.0;
+        const lBHoriz = Math.abs(lB.y2 - lB.y1) < 1.0;
+        if (lAHoriz !== lBHoriz) {
+          antiCheat.fake45BoxCorners.push({
+            net,
+            layer,
+            x: +cx.toFixed(1),
+            y: +cy.toFixed(1),
+            rMil: +Math.max(a1.r, a2.r).toFixed(1),
+            diagChordMil: +diagGap.toFixed(1),
+          });
+        }
+      }
+    }
+
+    const veryLongOrtho = list.filter((p) => isOrthoLine(p) && p.len >= 75.0);
+    for (let i = 0; i < veryLongOrtho.length; i++) {
+      const s1 = veryLongOrtho[i];
+      const s1H = Math.abs(s1.y2 - s1.y1) < 1.0;
+      for (let j = i + 1; j < veryLongOrtho.length; j++) {
+        const s2 = veryLongOrtho[j];
+        const s2H = Math.abs(s2.y2 - s2.y1) < 1.0;
+        if (s1H !== s2H) continue;
+        const perpGap = s1H ? Math.abs((s1.y1 + s1.y2) / 2 - (s2.y1 + s2.y2) / 2) : Math.abs((s1.x1 + s1.x2) / 2 - (s2.x1 + s2.x2) / 2);
+        if (perpGap < 10.0 || perpGap > 48.0) continue;
+        const overlap = s1H
+          ? Math.min(Math.max(s1.x1, s1.x2), Math.max(s2.x1, s2.x2)) - Math.max(Math.min(s1.x1, s1.x2), Math.min(s2.x1, s2.x2))
+          : Math.min(Math.max(s1.y1, s1.y2), Math.max(s2.y1, s2.y2)) - Math.max(Math.min(s1.y1, s1.y2), Math.min(s2.y1, s2.y2));
+        if (overlap < 75.0) continue;
+        // Flag ONLY flat straight-bar rectangular box hairpins (perpendicular straight line end-cap >= 8 mil with tight <14 mil corners).
+        // Smooth 180-deg semicircle U-foldbacks and concentric 45-deg fan foldbacks inside internal trenches/chambers are PERMITTED for high spatial utilization!
+        const s1Min = s1H ? (s1.x1 <= s1.x2 ? [s1.x1, s1.y1] : [s1.x2, s1.y2]) : (s1.y1 <= s1.y2 ? [s1.x1, s1.y1] : [s1.x2, s1.y2]);
+        const s1Max = s1H ? (s1.x1 > s1.x2 ? [s1.x1, s1.y1] : [s1.x2, s1.y2]) : (s1.y1 > s1.y2 ? [s1.x1, s1.y1] : [s1.x2, s1.y2]);
+        const s2Min = s2H ? (s2.x1 <= s2.x2 ? [s2.x1, s2.y1] : [s2.x2, s2.y2]) : (s2.y1 <= s2.y2 ? [s2.x1, s2.y1] : [s2.x2, s2.y2]);
+        const s2Max = s2H ? (s2.x1 > s2.x2 ? [s2.x1, s2.y1] : [s2.x2, s2.y2]) : (s2.y1 > s2.y2 ? [s2.x1, s2.y1] : [s2.x2, s2.y2]);
+        const isPerpFlatCap = (cap) =>
+          cap.kind === 'line' && cap.len >= 8.0 && isOrthoLine(cap) && ((Math.abs(cap.y2 - cap.y1) < 1.0) !== s1H);
+        const minSideTurn = dist(s1Min[0], s1Min[1], s2Min[0], s2Min[1]) < perpGap + 24.0 &&
+          list.some((cap) => cap.id !== s1.id && cap.id !== s2.id && isPerpFlatCap(cap) &&
+            Math.min(dist(cap.x1, cap.y1, s1Min[0], s1Min[1]), dist(cap.x2, cap.y2, s1Min[0], s1Min[1])) < 14.0 &&
+            Math.min(dist(cap.x1, cap.y1, s2Min[0], s2Min[1]), dist(cap.x2, cap.y2, s2Min[0], s2Min[1])) < 14.0);
+        const maxSideTurn = dist(s1Max[0], s1Max[1], s2Max[0], s2Max[1]) < perpGap + 24.0 &&
+          list.some((cap) => cap.id !== s1.id && cap.id !== s2.id && isPerpFlatCap(cap) &&
+            Math.min(dist(cap.x1, cap.y1, s1Max[0], s1Max[1]), dist(cap.x2, cap.y2, s1Max[0], s1Max[1])) < 14.0 &&
+            Math.min(dist(cap.x1, cap.y1, s2Max[0], s2Max[1]), dist(cap.x2, cap.y2, s2Max[0], s2Max[1])) < 14.0);
+        if (minSideTurn || maxSideTurn) {
+          antiCheat.flatPaperclips.push({
+            net,
+            layer,
+            perpGapMil: +perpGap.toFixed(1),
+            overlapMil: +overlap.toFixed(1),
+            x: +((s1.x1 + s1.x2 + s2.x1 + s2.x2) / 4).toFixed(1),
+            y: +((s1.y1 + s1.y2 + s2.y1 + s2.y2) / 4).toFixed(1),
+          });
+        }
+      }
+    }
+  }
+  if (antiCheat.fake45BoxCorners.length > 0) {
+    const f0 = antiCheat.fake45BoxCorners[0];
+    antiCheat.failures.push(`FAKE_45_BOX_CORNER_FAIL=${antiCheat.fake45BoxCorners.length} (first=${f0.net}@L${f0.layer} r=${f0.rMil}mil diag=${f0.diagChordMil}mil<12mil; use genuine >=20-60mil 45-deg fan bevels & concentric growing R>=18-90mil arcs!)`);
+  }
+  if (antiCheat.flatPaperclips.length > 0) {
+    const p0 = antiCheat.flatPaperclips[0];
+    antiCheat.failures.push(`FLAT_PAPERCLIP_LOOP_FAIL=${antiCheat.flatPaperclips.length} (first=${p0.net}@L${p0.layer} overlap=${p0.overlapMil}mil gap=${p0.perpGapMil}mil; use smooth ±180-deg semicircle S-waves instead of flat rectangular hairpins!)`);
+  }
+
   // Gate 3h: BGA_FIELD_MEANDER_FAIL (ban 180° trombone arcs inside SoC pad array or populated DRAM ball banks; PERMIT DRAM central ball-free trench!)
   if (socBox || dramBallBanks.length > 0) {
     for (const p of prims) {
@@ -1859,6 +1856,9 @@ async function runPcbAudit(args) {
       const effectiveSpanMm = +(maxEffMm - Math.min(...effVals)).toFixed(3);
       const { l1Count, l2Count, striplineCount } = mediumBreakdown(memberNets);
       timing.bytes[`Byte${b}`] = { count: members.length, l1Count, l2Count, striplineCount, minMm, maxMm, spanMm, effectiveSpanMm, maxEffMm, mixedMedium, limitMm: 0.80 };
+      if ((l16SigSet.size + l19SigSet.size) > 0 && (l1Count > 0 || l2Count > 0)) {
+        antiCheat.failures.push(`BYTE_ON_OUTER_LAYER_FAIL Byte${b}: l1=${l1Count}, l2=${l2Count} (Data Bytes DQ/DM/DQS must stay 100% on inner striplines L16/L19)`);
+      }
       const useEffCeiling = mixedMedium || l1Count > 0;
       const byteCeilingLimit = useEffCeiling ? 31.0 : 28.0;
       const byteCeilingVal = useEffCeiling ? maxEffMm : maxMm;
@@ -1952,7 +1952,25 @@ async function runPcbAudit(args) {
   const octilinearPct = allLines.length ? +((octiCount / allLines.length) * 100).toFixed(2) : 100;
   const quantizedArcPct = allArcs.length ? +((quantArcCount / allArcs.length) * 100).toFixed(2) : 100;
 
+  let narrowWidthCount = 0;
+  const narrowWidthSamples = [];
+  for (const l of allLines) {
+    const w = Number(l.width ?? l.lineWidth ?? l.w ?? 3.5);
+    if (w < MIN_WIDTH - 0.01) {
+      narrowWidthCount++;
+      if (narrowWidthSamples.length < 10) narrowWidthSamples.push({ kind: 'line', net: l.net, layer: l.layer, width: w, x: +l.startX.toFixed(1), y: +l.startY.toFixed(1) });
+    }
+  }
+  for (const a of allArcs) {
+    const w = Number(a.width ?? a.lineWidth ?? a.w ?? 3.5);
+    if (w < MIN_WIDTH - 0.01) {
+      narrowWidthCount++;
+      if (narrowWidthSamples.length < 10) narrowWidthSamples.push({ kind: 'arc', net: a.net, layer: a.layer, width: w, x: +a.startX.toFixed(1), y: +a.startY.toFixed(1) });
+    }
+  }
+
   const hardFailures = [];
+  if (narrowWidthCount > 0) hardFailures.push(`narrowWidth=${narrowWidthCount}(<${MIN_WIDTH}mil)`);
   if ((defects.diffCross._total || 0) > 0) hardFailures.push(`diffCross=${defects.diffCross._total}`);
   if ((defects.sameNetCross._total || 0) > 0) hardFailures.push(`sameNetCross=${defects.sameNetCross._total}`);
   if ((defects.sameNetClr._total || 0) > 0) hardFailures.push(`sameNetClr=${defects.sameNetClr._total}`);
@@ -1977,6 +1995,7 @@ async function runPcbAudit(args) {
     hardFailures,
     rules: {
       minClearanceMil: MIN_CLR,
+      minTrackWidthMil: MIN_WIDTH,
       sameNetClearanceMil: SAME_NET_CLR,
       d2dClearanceMil: D2D_CLR_MIL,
       socDes,
@@ -1992,9 +2011,11 @@ async function runPcbAudit(args) {
       l2NonOctiCount,
       quantizedArcPct,
       boxy90Arcs,
+      narrowWidthCount,
       sharpCornersCount: sharpCorners.length,
       spaghettiFails,
       spaghettiWarns: spaghettiWarns.slice(0, 10),
+      narrowWidthSamples,
       nonOctiSamples: nonOctiSamples.slice(0, 10),
       l2NonOctiSamples: l2NonOctiSamples.slice(0, 10),
       sharpCornersSample: sharpCorners.slice(0, 15),
@@ -2306,6 +2327,5 @@ async function runCapacityAudit(args) {
   console.log(JSON.stringify(report, null, 2));
 }
 
-if (mode === 'sch') await runSchAudit(rest);
-else if (mode === 'capacity') await runCapacityAudit(rest);
+if (mode === 'capacity') await runCapacityAudit(rest);
 else await runPcbAudit(rest);

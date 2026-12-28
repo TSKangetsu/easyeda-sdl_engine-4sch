@@ -46,7 +46,7 @@ if (!outDir) {
 
 fs.mkdirSync(outDir, { recursive: true });
 
-const bridgeUrl = pathToFileURL(path.resolve('src/bridge/lceda-bridge.js')).href;
+const bridgeUrl = new URL('../../../../packages/bridge/lceda-bridge.js', import.meta.url).href;
 const { LcedaBridge } = await import(bridgeUrl);
 
 const b = new LcedaBridge();
@@ -184,6 +184,9 @@ try {
       await eda.pcb_Layer.setLayerInvisible(lid).catch(() => {});
     }
     if (showIds.length > 0 && eda.pcb_Layer.selectLayer) {
+      const bounceLyr = showIds.find((id) => id !== showIds[0]) ?? (showIds[0] === 1 ? 2 : 1);
+      await eda.pcb_Layer.selectLayer(bounceLyr).catch(() => {});
+      await new Promise(r => setTimeout(r, 150));
       await eda.pcb_Layer.selectLayer(showIds[0]).catch(() => {});
     }
     for (const lid of showIds) {
@@ -236,10 +239,22 @@ try {
         await eda.pcb_Layer.setLayerInvisible(lid).catch(() => {});
       }
       if (eda.pcb_Layer.selectLayer) {
-        await eda.pcb_Layer.selectLayer(${lyr}).catch(() => {});
+        await eda.pcb_Layer.setLayerVisible(13).catch(() => {});
+        await eda.pcb_Layer.selectLayer(13).catch(() => {});
+        await new Promise(r => setTimeout(r, 200));
+      }
+      for (const lid of hideIds) {
+        await eda.pcb_Layer.setLayerInvisible(lid).catch(() => {});
       }
       await eda.pcb_Layer.setLayerVisible(${lyr}).catch(() => {});
-      await new Promise(r => setTimeout(r, 500));
+      if (eda.pcb_Layer.selectLayer) {
+        await eda.pcb_Layer.selectLayer(${lyr}).catch(() => {});
+      }
+      await new Promise(r => setTimeout(r, 800));
+      if (eda.dmt_EditorControl && eda.dmt_EditorControl.getCurrentRenderedAreaImage) {
+        await eda.dmt_EditorControl.getCurrentRenderedAreaImage().catch(() => null);
+      }
+      await new Promise(r => setTimeout(r, 300));
       return { active: ${lyr} };
     `);
     await saveCanvasPng(path.join(outDir, `solo-L${lyr}.png`));

@@ -16,7 +16,7 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 
 const filter = process.argv[2] || '';
-const bridgeUrl = pathToFileURL(path.resolve('src/bridge/lceda-bridge.js')).href;
+const bridgeUrl = new URL('../../../../packages/bridge/lceda-bridge.js', import.meta.url).href;
 const { LcedaBridge } = await import(bridgeUrl);
 
 const b = new LcedaBridge();

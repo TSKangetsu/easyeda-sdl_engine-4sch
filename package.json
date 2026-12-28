@@ -1,21 +1,41 @@
 {
-  "name": "eda-declarative-layout",
-  "version": "1.0.0",
-  "description": "Declarative component-driven schematic layout & wiring engine for EasyEDA Pro",
-  "main": "src/index.js",
+  "name": "eda-skills-monorepo",
+  "version": "2.0.0",
+  "description": "Two-domain EasyEDA Pro Monorepo strictly isolating Declarative Schematic (`schematic/`) and PCB Layout (`pcb-layout/`) over a shared RPC bridge (`packages/bridge/`)",
   "type": "module",
-  "scripts": {
-    "test": "node src/rv1126-debug/verify-live-netlist.js",
-    "audit:offline": "node src/rv1126-debug/audit-all-nets.js",
-    "rv1126:init": "node src/rv1126-debug/create-project.js",
-    "rv1126:build": "node src/rv1126-debug/generate-all-6-pages.js",
-    "rv1126:page": "node src/rv1126-debug/generate-one-page.js",
-    "rv1126:crops": "node src/rv1126-debug/render-module-crops.js",
-    "pcb:build": "node src/rv1126-debug/generate-pcb.js",
-    "pcb:verify": "node src/rv1126-debug/verify-live-pcb.js",
-    "example:ams1117": "node examples/test-declarative-circuit.js"
+  "exports": {
+    "./bridge": "./packages/bridge/index.js",
+    "./schematic": "./schematic/index.js",
+    "./pcb-layout": "./pcb-layout/index.js"
   },
-  "keywords": ["easyeda", "eda", "schematic", "declarative", "layout", "mcp"],
+  "scripts": {
+    "sch:audit": "node schematic/scripts/audit-all-nets.js",
+    "sch:audit-spec": "node schematic/scripts/audit-spec.js",
+    "sch:verify": "node schematic/scripts/verify-live-netlist.js",
+    "sch:crops": "node schematic/scripts/render-module-crops.js",
+    "sch:rv1126:init": "node schematic/projects/rv1126-minimal/create-project.js",
+    "sch:rv1126:build": "node schematic/projects/rv1126-minimal/generate-all-6-pages.js",
+    "sch:rv1126:page": "node schematic/projects/rv1126-minimal/generate-one-page.js",
+    "sch:example:ams1117": "node schematic/examples/test-declarative-circuit.js",
+    "pcb:ddr:audit": "node .agents/skills/lpddr4-pcb-routing/scripts/audit-ddr-v4126.mjs",
+    "pcb:ddr:preview": "node .agents/skills/lpddr4-pcb-routing/scripts/render-solo-preview.mjs",
+    "pcb:ddr:drc-live": "node .agents/skills/lpddr4-pcb-routing/scripts/check-live-ddr-drc.mjs",
+    "pcb:ddr:export-solo": "node .agents/skills/lpddr4-pcb-routing/scripts/export-clean-solo-layers.mjs",
+    "pcb:rv1126:build": "node pcb-layout/projects/rv1126-minimal/generate-pcb.js",
+    "pcb:rv1126:verify": "node pcb-layout/scripts/verify-live-pcb.js",
+    "test": "npm run sch:verify",
+    "audit:offline": "npm run sch:audit"
+  },
+  "keywords": [
+    "easyeda",
+    "eda",
+    "monorepo",
+    "schematic",
+    "pcb-layout",
+    "lpddr4",
+    "ddr4",
+    "ddr5"
+  ],
   "author": "Antigravity & User",
   "license": "Apache-2.0"
 }
